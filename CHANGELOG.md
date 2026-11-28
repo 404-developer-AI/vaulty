@@ -314,6 +314,9 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- Installing the portal as an app from Edge or Chrome showed a generic letter tile instead of the Vaulty logo: the
+  portal had no web app manifest and only an SVG favicon. It now serves `manifest.webmanifest` with 192 and 512 pixel
+  PNG icons (also maskable), an Apple touch icon and a theme colour, all reachable without signing in.
 - A backup cancelled before its first step had created the snapshot, or while that step was still running, left no
   failed snapshot behind, and the step could then create the snapshot as staged after the cancellation was handled, so
   it stayed staged for good. A cancelled backup now always records its snapshot as failed with the reason, and a

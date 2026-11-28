@@ -161,6 +161,38 @@ public sealed class AuthorizationMatrixTests(WebAppFixture app) : IClassFixture<
     }
 
     [PostgresFact]
+    public async Task The_app_manifest_and_its_icons_reach_a_visitor_who_is_not_signed_in()
+    {
+        var anonymous = app.Client();
+        var html = await (await anonymous.GetAsync("/account/login")).Content.ReadAsStringAsync();
+        Assert.Matches("""<link rel="manifest" href="manifest.webmanifest"\s*/?>""", html);
+        Assert.Matches("""<link rel="apple-touch-icon" href="icons/apple-touch-icon.png"\s*/?>""", html);
+
+        var manifest = await anonymous.GetAsync("/manifest.webmanifest");
+        Assert.Equal(HttpStatusCode.OK, manifest.StatusCode);
+        Assert.Equal("application/manifest+json", manifest.Content.Headers.ContentType?.MediaType);
+        using var json = System.Text.Json.JsonDocument.Parse(await manifest.Content.ReadAsStringAsync());
+        Assert.Equal("Vaulty", json.RootElement.GetProperty("name").GetString());
+        var icons = json.RootElement.GetProperty("icons").EnumerateArray()
+            .Select(i => (Src: i.GetProperty("src").GetString()!, Sizes: i.GetProperty("sizes").GetString()!, Purpose: i.GetProperty("purpose").GetString()!))
+            .ToList();
+        foreach (var size in new[] { "192x192", "512x512" })
+        {
+            Assert.Contains(icons, i => i.Sizes == size && i.Purpose == "any");
+            Assert.Contains(icons, i => i.Sizes == size && i.Purpose == "maskable");
+        }
+
+        foreach (var src in icons.Select(i => i.Src).Append("/icons/apple-touch-icon.png").Append("/icons/favicon-32.png"))
+        {
+            var icon = await anonymous.GetAsync(src);
+            Assert.True(icon.StatusCode == HttpStatusCode.OK, $"{src}: {icon.StatusCode}");
+            Assert.Equal("image/png", icon.Content.Headers.ContentType?.MediaType);
+            var bytes = await icon.Content.ReadAsByteArrayAsync();
+            Assert.True(bytes.Length > 8 && bytes[1] == (byte)'P' && bytes[2] == (byte)'N' && bytes[3] == (byte)'G', $"{src} is not a PNG");
+        }
+    }
+
+    [PostgresFact]
     public async Task A_user_without_a_permission_cannot_open_its_page_and_anonymous_users_are_sent_to_sign_in()
     {
         var anonymous = app.Client();
