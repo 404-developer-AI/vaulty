@@ -64,6 +64,7 @@ builder.Services.AddScoped<Vaulty.Web.DisplayTime>();
 builder.Services.AddScoped<Vaulty.Web.Search.QuickSearch>();
 builder.Services.AddSingleton<Vaulty.Infrastructure.Restore.RestoreService>();
 builder.Services.AddSingleton<Vaulty.Infrastructure.Retention.TenantDeletion>();
+builder.Services.AddSingleton<Vaulty.Infrastructure.Retention.BackupDataService>();
 builder.Services.AddSingleton<BackupSelection>();
 builder.Services.AddSingleton<Vaulty.Infrastructure.Retention.LegalHold>();
 builder.Services.AddSingleton<Vaulty.Infrastructure.Reporting.DashboardService>();

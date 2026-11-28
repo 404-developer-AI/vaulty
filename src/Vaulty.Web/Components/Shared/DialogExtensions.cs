@@ -26,3 +26,30 @@ public static class DialogExtensions
         return result is { Canceled: false, Data: true };
     }
 }
+
+public static class BackupDataDialogExtensions
+{
+    /// <summary>
+    /// Asks what happens to the backup data of protected objects (<see cref="DeleteBackupDataDialog"/>); null when cancelled.
+    /// </summary>
+    public static async Task<DeleteBackupDataDialog.Choice?> AskBackupDataDeletionAsync(this IDialogService dialogs, string title, string? message,
+        string subject, DateTimeOffset? earliestAt, bool stepUp, bool offerKeep = false, string keepLabel = "Exclude", string? keepText = null)
+    {
+        ArgumentNullException.ThrowIfNull(dialogs);
+        var parameters = new DialogParameters<DeleteBackupDataDialog>
+        {
+            { d => d.Title, title },
+            { d => d.Message, message },
+            { d => d.Subject, subject },
+            { d => d.EarliestAt, earliestAt },
+            { d => d.StepUp, stepUp },
+            { d => d.OfferKeep, offerKeep },
+            { d => d.KeepLabel, keepLabel },
+        };
+        if (keepText is not null) parameters.Add(d => d.KeepText, keepText);
+        var dialog = await dialogs.ShowAsync<DeleteBackupDataDialog>(title, parameters,
+            new DialogOptions { MaxWidth = MaxWidth.Small, CloseOnEscapeKey = true, CloseButton = false });
+        var result = await dialog.Result;
+        return result is { Canceled: false, Data: DeleteBackupDataDialog.Choice choice } ? choice : null;
+    }
+}

@@ -34,10 +34,13 @@ public sealed class TenantDeletion(NpgsqlDataSource dataSource, TimeProvider clo
         return new TenantDeletionState(row.State, Utc(row.RequestedAt), row.RequestedBy, Utc(row.RequestedAt)?.Add(WaitingPeriod), row.LegalHold, holdsBackups);
     }
 
-    /// <summary>True when the tenant has a snapshot, a pack in storage or a backup job that is queued or running.</summary>
+    /// <summary>
+    /// True when the tenant has a snapshot that is not expired, a pack that is still in storage, or a backup job that is
+    /// queued or running. A tenant whose backup data was all deleted holds no backups any more.
+    /// </summary>
     internal const string HoldsBackupsSql = """
-        SELECT EXISTS (SELECT 1 FROM vaulty.snapshots WHERE tenant_id = @tenantId)
-            OR EXISTS (SELECT 1 FROM vaulty.packs WHERE tenant_id = @tenantId)
+        SELECT EXISTS (SELECT 1 FROM vaulty.snapshots WHERE tenant_id = @tenantId AND state IN ('staged', 'committed', 'partial'))
+            OR EXISTS (SELECT 1 FROM vaulty.packs WHERE tenant_id = @tenantId AND state <> 'deleted')
             OR EXISTS (SELECT 1 FROM vaulty.jobs WHERE tenant_id = @tenantId AND state IN ('queued', 'running'))
         """;
 

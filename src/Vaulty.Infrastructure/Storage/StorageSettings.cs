@@ -50,6 +50,14 @@ public sealed record StorageSettings(
 {
     public const string SettingKey = "storage";
 
+    /// <summary>
+    /// True (the default, also for settings saved before the choice existed): the backup bucket has Object Lock in compliance
+    /// mode and versioning, and nothing can delete backup data before its lock expires. False: the organization chose
+    /// deletable storage, a backup bucket without Object Lock and without versioning, so backup data can be deleted from
+    /// the portal at any time. The choice is made when the buckets are created and follows the bucket.
+    /// </summary>
+    [JsonPropertyName("object_lock")] public bool ObjectLock { get; init; } = true;
+
     public static string SecretName(StorageRole role) => $"storage.{role.ToString().ToLowerInvariant()}.secret_key";
 
     /// <summary>A first backup can only be planned when every connection check passed.</summary>
@@ -115,6 +123,6 @@ public sealed class StorageClientFactory(PlatformSettings settings, ISecretStore
         using var secret = await secrets.GetAsync(StorageSettings.SecretName(role), cancellationToken).ConfigureAwait(false)
                            ?? throw new InvalidOperationException($"The {role} storage key is missing.");
         return new S3ObjectStore(new S3StoreSettings(current.ServiceUrl, current.Region, exportBucket ? current.ExportBucket : current.BackupBucket,
-            current.Identities[role].AccessKeyId), secret, clock);
+            current.Identities[role].AccessKeyId) { ObjectLock = !exportBucket && current.ObjectLock }, secret, clock);
     }
 }

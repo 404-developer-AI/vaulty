@@ -17,6 +17,12 @@ public sealed record S3StoreSettings(string ServiceUrl, string Region, string Bu
 
     /// <summary>Upper bound of one wait, also when Retry-After asks for longer.</summary>
     public TimeSpan MaxBackoff { get; init; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// False for a bucket without Object Lock (the export bucket, or deletable backup storage): writes carry no retention,
+    /// which such a bucket would refuse.
+    /// </summary>
+    public bool ObjectLock { get; init; } = true;
 }
 
 /// <summary>
@@ -52,6 +58,9 @@ public sealed class S3ObjectStore : IObjectStore, IObjectUploads, IDisposable
         };
         _client = new AmazonS3Client(new BasicAWSCredentials(settings.AccessKeyId, secretAccessKey.RevealString()), config);
     }
+
+    /// <summary>The retention a write carries: none on a bucket without Object Lock.</summary>
+    private DateTimeOffset? LockOf(ObjectPutOptions options) => _settings.ObjectLock ? options.LockUntil : null;
 
     /// <summary>Throttling responses seen, for the connection test and telemetry.</summary>
     public int ThrottledResponses { get; private set; }
@@ -94,7 +103,7 @@ public sealed class S3ObjectStore : IObjectStore, IObjectUploads, IDisposable
                 UseChunkEncoding = false,
                 AutoCloseStream = true,
             };
-            if (options.LockUntil is { } lockUntil)
+            if (LockOf(options) is { } lockUntil)
             {
                 request.ObjectLockMode = ObjectLockMode.Compliance;
                 request.ObjectLockRetainUntilDate = lockUntil.UtcDateTime;
@@ -105,7 +114,7 @@ public sealed class S3ObjectStore : IObjectStore, IObjectUploads, IDisposable
             {
                 throw new ObjectIntegrityException(key, "the ETag returned by the provider does not match the MD5 of the bytes");
             }
-            return new ObjectInfo(key, bytes.Length, etag, options.LockUntil, _clock.GetUtcNow());
+            return new ObjectInfo(key, bytes.Length, etag, LockOf(options), _clock.GetUtcNow());
         }, cancellationToken);
     }
 
@@ -194,7 +203,7 @@ public sealed class S3ObjectStore : IObjectStore, IObjectUploads, IDisposable
     {
         ArgumentNullException.ThrowIfNull(options);
         var request = new InitiateMultipartUploadRequest { BucketName = _settings.Bucket, Key = key };
-        if (options.LockUntil is { } lockUntil)
+        if (LockOf(options) is { } lockUntil)
         {
             request.ObjectLockMode = ObjectLockMode.Compliance;
             request.ObjectLockRetainUntilDate = lockUntil.UtcDateTime;
@@ -246,7 +255,7 @@ public sealed class S3ObjectStore : IObjectStore, IObjectUploads, IDisposable
                 BucketName = _store._settings.Bucket, Key = _key, UploadId = _uploadId, PartETags = _etags,
             }, cancellationToken), cancellationToken).ConfigureAwait(false);
             _completed = true;
-            return new ObjectInfo(_key, _stream.Length, response.ETag?.Trim('"'), _options.LockUntil, _store._clock.GetUtcNow());
+            return new ObjectInfo(_key, _stream.Length, response.ETag?.Trim('"'), _store.LockOf(_options), _store._clock.GetUtcNow());
         }
 
         public async ValueTask DisposeAsync()

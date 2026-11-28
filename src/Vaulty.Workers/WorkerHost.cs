@@ -143,7 +143,8 @@ public static class WorkerHost
             if (queue == TaskQueues.Gc)
             {
                 worker.AddScopedActivities<Vaulty.Workflows.Retention.GcActivities>()
-                    .AddWorkflow<Vaulty.Workflows.Retention.GcSweepWorkflow>();
+                    .AddWorkflow<Vaulty.Workflows.Retention.GcSweepWorkflow>()
+                    .AddWorkflow<Vaulty.Workflows.Retention.BackupDataDeletionWorkflow>();
             }
             if (settings.Synthetic && queue == TaskQueues.Backup)
             {

@@ -44,6 +44,7 @@ public static class Permissions
     public const string RetentionManage = "retention.manage";
     public const string LegalHoldManage = "legalhold.manage";
     public const string BackupsRun = "backups.run";
+    public const string BackupDataDelete = "backupdata.delete";
     public const string SnapshotsBrowse = "snapshots.browse";
 
     public const string RestoreInPlace = "restore.inplace";
@@ -88,6 +89,9 @@ public static class Permissions
             "Place a protected object or tenant on legal hold, or release the hold.", [PoliciesView],
             RequiresMfa: true, RequiresStepUp: true),
         new(BackupsRun, BackupGroup, "Back up now", "Start a backup outside the policy schedule.", [CustomersView]),
+        new(BackupDataDelete, BackupGroup, "Delete backup data",
+            "Delete the backup data of protected objects whose backups are stopped, at once or from a chosen date. With immutable storage not before the Object Lock ends.",
+            [PoliciesManage], RequiresMfa: true, RequiresStepUp: true),
         new(SnapshotsBrowse, BackupGroup, "Browse snapshots",
             "Browse and search snapshots and preview items.", [CustomersView], RequiresMfa: true),
 

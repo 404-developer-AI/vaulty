@@ -113,6 +113,9 @@ public interface IWorkflowStarter
     /// or the job recorded another run; the job reconciler then closes the job or sends the request to the right run.
     /// </summary>
     Task<bool> CancelAsync(string workflowId, string? runId, CancellationToken cancellationToken = default);
+
+    /// <summary>Deletes the requested backup data of a tenant now (garbage collection under its own identity).</summary>
+    Task StartBackupDataDeletionAsync(Guid organizationId, Guid tenantId, CancellationToken cancellationToken = default);
 }
 
 public sealed class TemporalWorkflowStarter(Func<Task<ITemporalClient>> client, NpgsqlDataSource dataSource) : IWorkflowStarter
@@ -132,6 +135,19 @@ public sealed class TemporalWorkflowStarter(Func<Task<ITemporalClient>> client, 
         await temporal.StartWorkflowAsync((Restore.RestoreWorkflow w) => w.RunAsync(input, false),
             new WorkflowOptions(RestoreWorkflowId(restoreId), TaskQueues.Restore) { IdConflictPolicy = Temporalio.Api.Enums.V1.WorkflowIdConflictPolicy.UseExisting })
             .ConfigureAwait(false);
+    }
+
+    public async Task StartBackupDataDeletionAsync(Guid organizationId, Guid tenantId, CancellationToken cancellationToken = default)
+    {
+        var temporal = await client().ConfigureAwait(false);
+        // One run per tenant: a run that is already going picks up the new request before it ends.
+        await temporal.StartWorkflowAsync((Retention.BackupDataDeletionWorkflow w) => w.RunAsync(new Retention.TenantTarget(organizationId, tenantId)),
+            new WorkflowOptions(Retention.BackupDataDeletionWorkflow.IdFor(tenantId), TaskQueues.Gc)
+            {
+                IdConflictPolicy = Temporalio.Api.Enums.V1.WorkflowIdConflictPolicy.UseExisting,
+                IdReusePolicy = Temporalio.Api.Enums.V1.WorkflowIdReusePolicy.AllowDuplicate,
+                Rpc = new() { CancellationToken = cancellationToken },
+            }).ConfigureAwait(false);
     }
 
     public async Task<bool> CancelAsync(string workflowId, string? runId, CancellationToken cancellationToken = default)

@@ -21,6 +21,9 @@ public interface IBackupStorage
 
     /// <summary>True when the connection test of the storage account passed (required before any backup is planned).</summary>
     Task<bool> ReadyAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>True for immutable storage (Object Lock); false when the organization chose deletable storage.</summary>
+    Task<bool> ObjectLockAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
 }
 
 /// <summary>The backup bucket through one storage identity: the worker identity by default, the garbage-collection identity in the gc service.</summary>
@@ -50,6 +53,9 @@ public sealed class S3BackupStorage(StorageClientFactory factory, StorageRole ro
 
     public async Task<bool> ReadyAsync(CancellationToken cancellationToken = default) =>
         (await factory.SettingsAsync(cancellationToken).ConfigureAwait(false))?.Ready == true;
+
+    public async Task<bool> ObjectLockAsync(CancellationToken cancellationToken = default) =>
+        (await factory.SettingsAsync(cancellationToken).ConfigureAwait(false))?.ObjectLock != false;
 }
 
 /// <summary>

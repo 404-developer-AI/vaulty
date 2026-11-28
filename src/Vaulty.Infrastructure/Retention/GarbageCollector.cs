@@ -25,9 +25,11 @@ public sealed record GcOptions
     public Func<CancellationToken, Task<DateTimeOffset>>? ReferenceClock { get; init; }
 }
 
+/// <param name="ObjectsDeleted">Protected objects whose backup data was deleted on request in this run (or would be, in a dry run).</param>
 public sealed record GcReport(
     Guid RunId, bool DryRun, string State, string? Reason, int SnapshotsExpired, int LiveSnapshots, int PacksDeleted, long BytesDeleted,
-    int PacksWaitingForLock, int PacksLocked, int ManifestsDeleted, int ItemRowsDeleted, long TenantBytes, IReadOnlyList<string> SampleKeys);
+    int PacksWaitingForLock, int PacksLocked, int ManifestsDeleted, int ItemRowsDeleted, long TenantBytes, IReadOnlyList<string> SampleKeys,
+    int ObjectsDeleted = 0);
 
 /// <summary>
 /// Garbage collection of one tenant, mark and sweep. Mark: snapshots outside retention (never under legal hold, and never
@@ -35,6 +37,11 @@ public sealed record GcReport(
 /// packs, index files, manifests and snapshot roots that nothing live references and whose Object Lock has expired are
 /// deleted with the garbage-collection identity, the only one that may delete. Refuses to run when the clocks disagree,
 /// while a backup of the tenant runs, or when a run would remove more than the kill-switch share of the tenant.
+/// A protected object whose backup data an administrator asked to delete, once that date has come, loses every snapshot
+/// whatever its retention; such a run is not held back by the kill switch, since the deletion was asked for. Its item
+/// rows and failure records are removed and the object is reset, so a later backup starts from scratch.
+/// With deletable storage (no Object Lock on the backup bucket) the recorded lock dates are not binding: unreferenced data
+/// is removed at once.
 /// </summary>
 public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage storage, TenantKeyProvider keys, TimeProvider clock, GcOptions? options = null)
 {
@@ -70,15 +77,16 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             }
         }
 
+        var objectLock = await storage.ObjectLockAsync(cancellationToken).ConfigureAwait(false);
         var plan = await PlanAsync(store, organizationId, tenantId, now, cancellationToken).ConfigureAwait(false);
         if (plan.RunningBackups > 0)
         {
             return await RefuseAsync(organizationId, runId, dryRun, "A backup of this tenant is running; garbage collection waits for it.", cancellationToken)
                 .ConfigureAwait(false);
         }
-        var deletable = plan.DeadPacks.Where(p => p.LockUntil <= now).ToList();
+        var deletable = plan.DeadPacks.Where(p => !objectLock || p.LockUntil <= now).ToList();
         var deletableBytes = deletable.Sum(p => p.Size);
-        if (!plan.TenantDeleted && plan.TenantBytes > 0 && (double)deletableBytes / plan.TenantBytes > _options.MaxDeleteFraction)
+        if (!plan.TenantDeleted && plan.Purged.Count == 0 && plan.TenantBytes > 0 && (double)deletableBytes / plan.TenantBytes > _options.MaxDeleteFraction)
         {
             return await RefuseAsync(organizationId, runId, dryRun,
                 $"This run would remove {100.0 * deletableBytes / plan.TenantBytes:F0}% of the tenant's data, more than the limit of {100 * _options.MaxDeleteFraction:F0}%.",
@@ -122,7 +130,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
                 try
                 {
                     var head = await store.HeadAsync(key, cancellationToken).ConfigureAwait(false);
-                    if (head is null || head.LockUntil > now) continue;
+                    if (head is null || (objectLock && head.LockUntil > now)) continue;
                     await store.DeleteAsync(key, cancellationToken).ConfigureAwait(false);
                     if (plan.DeadManifestKeys.Contains(key)) manifestsDeleted++;
                 }
@@ -144,6 +152,26 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
                        AND i.deleted_sequence IS NOT NULL AND i.deleted_sequence <= l.live_from
                     """, new { tenantId, objects = plan.LiveFrom.Keys.ToArray(), limits = plan.LiveFrom.Values.ToArray() }, session.Transaction,
                     cancellationToken: cancellationToken)).ConfigureAwait(false);
+                if (plan.Purged.Count > 0)
+                {
+                    // The snapshots are gone, so nothing may still point at the object's items: remove them all, with the
+                    // failure records, and reset the object so a later backup is a full one.
+                    var purged = plan.Purged.ToArray();
+                    itemRows += await session.Connection.ExecuteAsync(new CommandDefinition(
+                        "DELETE FROM vaulty.items WHERE tenant_id = @tenantId AND protected_object_id = ANY(@purged)",
+                        new { tenantId, purged }, session.Transaction, commandTimeout: 600, cancellationToken: cancellationToken)).ConfigureAwait(false);
+                    await session.Connection.ExecuteAsync(new CommandDefinition(
+                        """
+                        DELETE FROM vaulty.item_failures WHERE tenant_id = @tenantId AND protected_object_id = ANY(@purged);
+                        UPDATE vaulty.protected_objects SET data_deleted_at = @now, delta_state = '{}', last_snapshot_id = NULL
+                         WHERE tenant_id = @tenantId AND id = ANY(@purged) AND data_deleted_at IS NULL;
+                        """, new { tenantId, purged, now }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+                    foreach (var objectId in purged)
+                    {
+                        await AuditLog.WriteAsync(session, "system:gc", "backup.data_deleted", $"object:{objectId}",
+                            new { run = runId, tenant = tenantId, object_lock = objectLock }, cancellationToken).ConfigureAwait(false);
+                    }
+                }
                 await AuditLog.WriteAsync(session, "system:gc", "gc.completed", $"tenant:{tenantId}",
                     new { run = runId, packs = packsDeleted, bytes = bytesDeleted, snapshots = plan.ExpiredSnapshots.Count, locked }, cancellationToken).ConfigureAwait(false);
                 await session.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -152,7 +180,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
 
         var report = new GcReport(runId, dryRun, "succeeded", null, plan.ExpiredSnapshots.Count, plan.LiveSnapshots, dryRun ? deletable.Count : packsDeleted,
             dryRun ? deletableBytes : bytesDeleted, plan.DeadPacks.Count - deletable.Count, locked, dryRun ? plan.DeadManifestKeys.Count : manifestsDeleted, itemRows,
-            plan.TenantBytes, deletable.Take(20).Select(p => p.ObjectKey).ToList());
+            plan.TenantBytes, deletable.Take(20).Select(p => p.ObjectKey).ToList(), plan.Purged.Count);
         await FinishAsync(organizationId, report, cancellationToken).ConfigureAwait(false);
         return report;
     }
@@ -160,7 +188,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
     private sealed record DeadPack(Guid Id, string Hash, string ObjectKey, long Size, DateTimeOffset LockUntil);
 
     private sealed record Plan(List<Guid> ExpiredSnapshots, int LiveSnapshots, Dictionary<Guid, long> LiveFrom, List<DeadPack> DeadPacks,
-        HashSet<string> DeadManifestKeys, List<string> ExpiredRootKeys, long TenantBytes, int RunningBackups, bool TenantDeleted);
+        HashSet<string> DeadManifestKeys, List<string> ExpiredRootKeys, long TenantBytes, int RunningBackups, bool TenantDeleted, HashSet<Guid> Purged);
 
     private async Task<Plan> PlanAsync(IObjectStore store, Guid organizationId, Guid tenantId, DateTimeOffset now, CancellationToken cancellationToken)
     {
@@ -171,9 +199,11 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         var running = await session.Connection.ExecuteScalarAsync<int>(new CommandDefinition(
             "SELECT count(*) FROM vaulty.snapshots WHERE tenant_id = @tenantId AND state = 'staged' AND started_at > @since",
             new { tenantId, since = now - _options.FailedBackupGrace }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
-        var objects = (await session.Connection.QueryAsync<(Guid Id, string State, bool LegalHold)>(new CommandDefinition(
-            "SELECT id, state, legal_hold FROM vaulty.protected_objects WHERE tenant_id = @tenantId", new { tenantId }, session.Transaction,
-            cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
+        var objects = (await session.Connection.QueryAsync<(Guid Id, string State, bool LegalHold, bool DeletionDue)>(new CommandDefinition(
+            """
+            SELECT id, state, legal_hold, (data_deletion_at IS NOT NULL AND data_deletion_at <= @now AND data_deleted_at IS NULL) AS deletion_due
+              FROM vaulty.protected_objects WHERE tenant_id = @tenantId
+            """, new { tenantId, now }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
         var snapshots = (await session.Connection.QueryAsync<(Guid Id, Guid ObjectId, long Sequence, DateTime StartedAt)>(new CommandDefinition(
             "SELECT id, protected_object_id, sequence, started_at FROM vaulty.snapshots WHERE tenant_id = @tenantId AND state IN ('committed', 'partial')",
             new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
@@ -182,6 +212,8 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         var expired = new List<Guid>();
         var live = new List<(Guid Id, Guid ObjectId)>();
         var liveFrom = new Dictionary<Guid, long>();
+        // Deleting on request needs the backups stopped and no legal hold; a hold placed after the request wins.
+        var purgedObjects = objects.Where(o => o.DeletionDue && o.State != "active" && !o.LegalHold && !tenant.LegalHold).Select(o => o.Id).ToHashSet();
         foreach (var o in objects)
         {
             var policy = await PolicyResolver.ForObjectAsync(dataSource, organizationId, tenantId, o.Id, cancellationToken).ConfigureAwait(false);
@@ -194,8 +226,9 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
                 // The newest snapshot outlives retention while backups are meant to continue, so stopped backups never lose
                 // the last copy. A deleted tenant, a vanished source and a deliberately excluded object have no next backup:
                 // there every snapshot ends with its retention.
-                var keep = hold || new DateTimeOffset(DateTime.SpecifyKind(s.StartedAt, DateTimeKind.Utc)) >= cutoff
-                           || (!tenantDeleted && o.State is not ("source_deleted" or "excluded") && s.Id == newest.Id);
+                var keep = !purgedObjects.Contains(o.Id)
+                           && (hold || new DateTimeOffset(DateTime.SpecifyKind(s.StartedAt, DateTimeKind.Utc)) >= cutoff
+                               || (!tenantDeleted && o.State is not ("source_deleted" or "excluded") && s.Id == newest.Id));
                 if (keep) live.Add((s.Id, o.Id));
                 else expired.Add(s.Id);
             }
@@ -219,11 +252,12 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
                    AND (i.deleted_sequence IS NULL OR i.deleted_sequence > b.live_from) AND i.preview_chunks IS NOT NULL
                 UNION ALL
                 SELECT coalesce(i.content_chunks, '') || coalesce(i.preview_chunks, '') FROM vaulty.items i
-                 WHERE i.tenant_id = @tenantId AND i.state = 'staged' AND i.created_at > @grace
+                 WHERE i.tenant_id = @tenantId AND i.state = 'staged' AND i.created_at > @grace AND NOT (i.protected_object_id = ANY(@purged))
             ),
             ids AS (SELECT DISTINCT substring(v.chunks FROM g * 32 + 1 FOR 32) AS chunk FROM versions v, generate_series(0, length(v.chunks) / 32 - 1) g)
             SELECT DISTINCT c.pack_id FROM ids JOIN vaulty.chunk_index c ON c.tenant_id = @tenantId AND c.chunk_hash = ids.chunk
-            """, new { tenantId, objects = liveFrom.Keys.ToArray(), limits = liveFrom.Values.ToArray(), grace = now - _options.FailedBackupGrace },
+            """, new { tenantId, objects = liveFrom.Keys.ToArray(), limits = liveFrom.Values.ToArray(), grace = now - _options.FailedBackupGrace,
+                purged = purgedObjects.ToArray() },
             session.Transaction, commandTimeout: 600, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToHashSet();
         var packs = (await session.Connection.QueryAsync<(Guid Id, string ObjectKey, long Size, DateTime LockUntil, string State, DateTime CreatedAt)>(new CommandDefinition(
             "SELECT id, object_key, size, lock_until, state, created_at FROM vaulty.packs WHERE tenant_id = @tenantId AND state <> 'deleted'",
@@ -262,7 +296,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             expiredRoots.Add(RepositoryLayout.Snapshot(tenantId, objectId, id));
         }
         return new Plan(expired, live.Count, liveFrom, dead, deadManifests, expiredRoots, packs.Where(p => p.State == "committed").Sum(p => p.Size), running,
-            tenantDeleted);
+            tenantDeleted, purgedObjects);
     }
 
     private static async Task DeleteIfPresentAsync(IObjectStore store, string key, CancellationToken cancellationToken)

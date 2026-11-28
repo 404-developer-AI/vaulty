@@ -17,7 +17,9 @@ public interface IStorageInspector : IDisposable
 
 /// <summary>
 /// The six checks every storage configuration must pass before a first backup can be planned. Each result is shown
-/// separately; one red check blocks planning.
+/// separately; one red check blocks planning. The bucket must match the chosen storage: immutable storage needs Object
+/// Lock and versioning on the backup bucket, deletable storage needs neither (a delete must remove the data, not leave a
+/// version behind). In both, the worker must not be able to delete and the garbage-collection identity must.
 /// </summary>
 public sealed class StorageConnectionTest(TimeProvider clock, Func<TimeSpan, CancellationToken, Task>? delay = null)
 {
@@ -45,27 +47,42 @@ public sealed class StorageConnectionTest(TimeProvider clock, Func<TimeSpan, Can
                 }
                 return missing.Count == 0 ? (true, "all reachable") : (false, "not reachable: " + string.Join(", ", missing));
             }).ConfigureAwait(false),
-            await CheckAsync("Object Lock on the backup bucket", async () =>
-            {
-                var backup = await inspector.ObjectLockEnabledAsync(settings.BackupBucket, cancellationToken).ConfigureAwait(false);
-                var export = await inspector.ObjectLockEnabledAsync(settings.ExportBucket, cancellationToken).ConfigureAwait(false);
-                return (backup && !export, $"backup bucket {(backup ? "locked" : "NOT locked")}, export bucket {(export ? "locked (must not be)" : "not locked")}");
-            }).ConfigureAwait(false),
-            await CheckAsync("Versioning on the backup bucket", async () =>
-            {
-                var on = await inspector.VersioningEnabledAsync(settings.BackupBucket, cancellationToken).ConfigureAwait(false);
-                return (on, on ? "enabled" : "disabled");
-            }).ConfigureAwait(false),
+            settings.ObjectLock
+                ? await CheckAsync("Object Lock on the backup bucket", async () =>
+                {
+                    var backup = await inspector.ObjectLockEnabledAsync(settings.BackupBucket, cancellationToken).ConfigureAwait(false);
+                    var export = await inspector.ObjectLockEnabledAsync(settings.ExportBucket, cancellationToken).ConfigureAwait(false);
+                    return (backup && !export, $"backup bucket {(backup ? "locked" : "NOT locked")}, export bucket {(export ? "locked (must not be)" : "not locked")}");
+                }).ConfigureAwait(false)
+                : await CheckAsync("No Object Lock on the backup bucket (deletable storage)", async () =>
+                {
+                    var backup = await inspector.ObjectLockEnabledAsync(settings.BackupBucket, cancellationToken).ConfigureAwait(false);
+                    var export = await inspector.ObjectLockEnabledAsync(settings.ExportBucket, cancellationToken).ConfigureAwait(false);
+                    return (!backup && !export, backup
+                        ? "the backup bucket has Object Lock, so it is immutable: choose immutable storage or another bucket"
+                        : $"backup bucket not locked, export bucket {(export ? "locked (must not be)" : "not locked")}");
+                }).ConfigureAwait(false),
+            settings.ObjectLock
+                ? await CheckAsync("Versioning on the backup bucket", async () =>
+                {
+                    var on = await inspector.VersioningEnabledAsync(settings.BackupBucket, cancellationToken).ConfigureAwait(false);
+                    return (on, on ? "enabled" : "disabled");
+                }).ConfigureAwait(false)
+                : await CheckAsync("No versioning on the backup bucket (deletable storage)", async () =>
+                {
+                    var on = await inspector.VersioningEnabledAsync(settings.BackupBucket, cancellationToken).ConfigureAwait(false);
+                    return (!on, on ? "enabled: deleted data would stay behind as old versions" : "disabled");
+                }).ConfigureAwait(false),
         };
 
         var key = TestPrefix + Guid.NewGuid().ToString("N");
         var lockUntil = clock.GetUtcNow() + TestLock;
-        checks.Add(await CheckAsync("The worker writes with a lock", async () =>
+        checks.Add(await CheckAsync(settings.ObjectLock ? "The worker writes with a lock" : "The worker writes", async () =>
         {
             await inspector.BackupStore(StorageRole.Worker).PutAsync(key, new MemoryStream("vaulty connection test"u8.ToArray()),
-                new ObjectPutOptions(lockUntil), cancellationToken).ConfigureAwait(false);
+                new ObjectPutOptions(settings.ObjectLock ? lockUntil : null), cancellationToken).ConfigureAwait(false);
             var head = await inspector.BackupStore(StorageRole.Worker).HeadAsync(key, cancellationToken).ConfigureAwait(false);
-            return (head is not null, head is null ? "written but not found" : $"locked until {lockUntil:u}");
+            return (head is not null, head is null ? "written but not found" : settings.ObjectLock ? $"locked until {lockUntil:u}" : "written without a lock");
         }).ConfigureAwait(false));
 
         checks.Add(await CheckAsync("The worker cannot delete", async () =>
@@ -87,13 +104,13 @@ public sealed class StorageConnectionTest(TimeProvider clock, Func<TimeSpan, Can
             }
         }).ConfigureAwait(false));
 
-        checks.Add(await CheckAsync("Garbage collection deletes an expired object", async () =>
+        checks.Add(await CheckAsync(settings.ObjectLock ? "Garbage collection deletes an expired object" : "Garbage collection deletes", async () =>
         {
             var wait = lockUntil - clock.GetUtcNow() + TimeSpan.FromSeconds(1);
-            if (wait > TimeSpan.Zero) await _delay(wait, cancellationToken).ConfigureAwait(false);
+            if (settings.ObjectLock && wait > TimeSpan.Zero) await _delay(wait, cancellationToken).ConfigureAwait(false);
             await inspector.BackupStore(StorageRole.Gc).DeleteAsync(key, cancellationToken).ConfigureAwait(false);
             var gone = await inspector.BackupStore(StorageRole.Gc).HeadAsync(key, cancellationToken).ConfigureAwait(false) is null;
-            return (gone, gone ? "deleted after the lock expired" : "the object is still there");
+            return (gone, !gone ? "the object is still there" : settings.ObjectLock ? "deleted after the lock expired" : "deleted");
         }).ConfigureAwait(false));
 
         return new StorageTestResult(clock.GetUtcNow(), checks, inspector.ThrottledResponses);
@@ -142,7 +159,7 @@ public sealed class S3StorageInspector : IStorageInspector
                 ResponseChecksumValidation = ResponseChecksumValidation.WHEN_REQUIRED,
             });
             inspector._stores[role] = new S3ObjectStore(new S3StoreSettings(settings.ServiceUrl, settings.Region, settings.BackupBucket,
-                identity.AccessKeyId), secret, clock);
+                identity.AccessKeyId) { ObjectLock = settings.ObjectLock }, secret, clock);
         }
         return inspector;
     }

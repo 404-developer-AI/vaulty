@@ -44,6 +44,8 @@ public sealed class AuthorizationMatrixTests(WebAppFixture app) : IClassFixture<
         ["/connect/microsoft/expired"] = null,
         ["/settings/webhooks"] = VaultyPolicies.Permission(Permissions.SettingsManage),
         ["/jobs"] = VaultyPolicies.Permission(Permissions.JobsView),
+        ["/backup-data"] = VaultyPolicies.Permission(Permissions.CustomersView),
+        ["/backup-data/{TenantId:guid}"] = VaultyPolicies.Permission(Permissions.CustomersView),
         ["/customers"] = VaultyPolicies.Permission(Permissions.CustomersView),
         ["/customers/{CustomerId:guid}"] = VaultyPolicies.Permission(Permissions.CustomersView),
         ["/customers/{CustomerId:guid}/connect"] = VaultyPolicies.Permission(Permissions.TenantsConnect),

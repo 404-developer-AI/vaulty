@@ -22,6 +22,9 @@ public sealed class InMemoryObjectStore(TimeProvider? clock = null) : IObjectSto
     /// <summary>When false, deletes are refused as if the identity had no delete right (worker identity).</summary>
     public bool DeleteAllowed { get; set; } = true;
 
+    /// <summary>When false, the store behaves like a bucket without Object Lock: writes keep no retention.</summary>
+    public bool ObjectLock { get; set; } = true;
+
     public int Count => _objects.Count;
 
     public long TotalBytes => _objects.Values.Sum(o => (long)o.Data.Length);
@@ -43,7 +46,7 @@ public sealed class InMemoryObjectStore(TimeProvider? clock = null) : IObjectSto
 
         var now = _clock.GetUtcNow();
         var etag = Convert.ToHexStringLower(MD5.HashData(data));
-        var stored = new StoredObject(data, options.LockUntil, now, etag);
+        var stored = new StoredObject(data, ObjectLock ? options.LockUntil : null, now, etag);
         while (true)
         {
             if (_objects.TryGetValue(key, out var existing))

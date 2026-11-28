@@ -238,3 +238,10 @@ public sealed class DashboardsMigration : SqlMigration
 {
     protected override string ScriptName => "0020_dashboards";
 }
+
+[DbContext(typeof(VaultyDbContext))]
+[Migration("20261111000021_BackupDataDeletion")]
+public sealed class BackupDataDeletionMigration : SqlMigration
+{
+    protected override string ScriptName => "0021_backup_data_deletion";
+}

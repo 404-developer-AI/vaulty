@@ -1,0 +1,117 @@
+@page "/backup-data"
+@attribute [Authorize(Policy = "perm:" + Permissions.CustomersView)]
+@using Vaulty.Infrastructure.Retention
+@inject BackupDataService Data
+@inject CurrentAccess Current
+@inject DisplayTime Time
+
+<PageTitle>Backup data · Vaulty</PageTitle>
+
+<PageHeader Title="Backup data" Lede="@Lede" />
+
+@if (_error is not null)
+{
+    <Notice Tone="error" Title="The backup data could not be loaded" OnRetry="LoadAsync">@_error</Notice>
+}
+
+<Section Flush="true">
+    <div class="vy-table-toolbar" style="padding: 4px 20px 0">
+        <div class="vy-table-search">
+            <MudTextField T="string" @bind-Value="_search" Immediate="true" Placeholder="Customer or tenant" Clearable="true" Variant="Variant.Outlined"
+                          Margin="Margin.Dense" Adornment="Adornment.Start" AdornmentIcon="@Icons.Material.Outlined.Search" aria-label="Search tenants" />
+        </div>
+        <MudCheckBox T="bool" @bind-Value="_onlyStopped" Color="Color.Primary">Only tenants with data of stopped backups</MudCheckBox>
+    </div>
+    <MudTable Items="Filtered" Dense="true" Hover="true" Elevation="0" Loading="_loading" LoadingProgressColor="Color.Primary" Breakpoint="Breakpoint.None"
+              HorizontalScrollbar="true" OnRowClick="@((TableRowClickEventArgs<BackupDataTenant> e) => Open(e.Item))" T="BackupDataTenant" Style="cursor: pointer">
+        <HeaderContent>
+            <MudTh><MudTableSortLabel T="BackupDataTenant" SortBy="@(t => t.CustomerName)">Customer</MudTableSortLabel></MudTh>
+            <MudTh><MudTableSortLabel T="BackupDataTenant" SortBy="@(t => t.TenantName)">Tenant</MudTableSortLabel></MudTh>
+            <MudTh><MudTableSortLabel T="BackupDataTenant" SortBy="@(t => t.StoredBytes)">Stored</MudTableSortLabel></MudTh>
+            <MudTh>Protected objects</MudTh>
+            <MudTh>Backups</MudTh>
+            <MudTh>Deletion</MudTh>
+        </HeaderContent>
+        <RowTemplate>
+            <MudTd><span class="vy-mono">@context.CustomerCode</span> @context.CustomerName</MudTd>
+            <MudTd><a href="@($"/backup-data/{context.TenantId}")">@context.TenantName</a></MudTd>
+            <MudTd>@ObjectLabels.Size(context.StoredBytes)</MudTd>
+            <MudTd>@context.WithData with snapshots</MudTd>
+            <MudTd>
+                @if (context.BackedUp > 0)
+                {
+                    <span class="vy-status succeeded">@context.BackedUp backed up</span>
+                }
+                @if (Stopped(context) > 0)
+                {
+                    <span class="vy-status neutral ml-1" title="Backups are stopped; the data is still stored">@Stopped(context) stopped</span>
+                }
+                @if (context.BackedUp == 0 && Stopped(context) == 0)
+                {
+                    <span class="vy-muted">None</span>
+                }
+            </MudTd>
+            <MudTd>
+                @if (context.DeletionsPending > 0)
+                {
+                    <span class="vy-status partial">@context.DeletionsPending set to be deleted</span>
+                }
+            </MudTd>
+        </RowTemplate>
+        <NoRecordsContent>
+            <EmptyState Title="@(_tenants.Count == 0 ? "No backup data yet" : "No tenant matches")" Icon="@Icons.Material.Outlined.Inventory2" Compact="true" />
+        </NoRecordsContent>
+    </MudTable>
+</Section>
+
+@code {
+    [CascadingParameter] private Task<AuthenticationState> AuthenticationState { get; set; } = default!;
+    [Inject] private NavigationManager Navigation { get; set; } = default!;
+
+    private IReadOnlyList<BackupDataTenant> _tenants = [];
+    private bool _loading = true;
+    private bool _objectLock = true;
+    private string? _error;
+    private string? _search;
+    private bool _onlyStopped;
+
+    private string Lede => _objectLock
+        ? "What is stored per tenant, and which protected objects are still backed up. The storage is immutable: backup data of stopped backups can be deleted once its Object Lock ends."
+        : "What is stored per tenant, and which protected objects are still backed up. The storage is deletable: backup data of stopped backups can be deleted at once or from a date you choose.";
+
+    private static int Stopped(BackupDataTenant t) => Math.Max(0, t.Objects - t.BackedUp);
+
+    private IEnumerable<BackupDataTenant> Filtered => _tenants
+        .Where(t => string.IsNullOrWhiteSpace(_search) || $"{t.CustomerCode} {t.CustomerName} {t.TenantName}".Contains(_search.Trim(), StringComparison.OrdinalIgnoreCase))
+        .Where(t => !_onlyStopped || Stopped(t) > 0);
+
+    protected override async Task OnInitializedAsync()
+    {
+        await Time.LoadAsync();
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        _loading = true;
+        _error = null;
+        try
+        {
+            _objectLock = await Data.ObjectLockAsync();
+            _tenants = await Data.TenantsAsync(await Current.GetAsync((await AuthenticationState).User));
+        }
+        catch (Npgsql.NpgsqlException ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private void Open(BackupDataTenant? tenant)
+    {
+        if (tenant is not null) Navigation.NavigateTo($"/backup-data/{tenant.TenantId}");
+    }
+}

@@ -21,9 +21,11 @@ public sealed record SetupStep(string Description, bool Done);
 public sealed class StorageSetupException(string message, Exception? inner = null) : Exception(message, inner);
 
 /// <summary>
-/// The storage setup assistant: with one administrative key it creates the backup bucket (Object Lock and versioning,
-/// which only work when set at creation), the export bucket (lifecycle of one day), and one IAM user per storage identity
-/// with a least-privilege policy and an access key. The identity keys go to the secrets store; the administrative key is
+/// The storage setup assistant: with one administrative key it creates the backup bucket, the export bucket (lifecycle of
+/// one day), and one IAM user per storage identity with a least-privilege policy and an access key. The backup bucket is
+/// immutable (Object Lock and versioning, which only work when set at creation) unless the organization chose deletable
+/// storage: then it has neither, and backup data can be deleted from the portal. The choice cannot be changed afterwards
+/// for the same bucket. The identity keys go to the secrets store; the administrative key is
 /// only used in memory for the duration of the call.
 /// </summary>
 public sealed partial class StorageSetupAssistant(ISecretStore secrets, PlatformSettings settings, ILogger<StorageSetupAssistant> logger)
@@ -34,7 +36,7 @@ public sealed partial class StorageSetupAssistant(ISecretStore secrets, Platform
     public static (string Backup, string Export) BucketNames(string prefix) => ($"{prefix}-backup", $"{prefix}-export");
 
     public async Task<IReadOnlyList<SetupStep>> RunAsync(string region, string bucketPrefix, string adminAccessKeyId, Secret adminSecretKey,
-        string actor, StorageEndpoints? endpoints = null, CancellationToken cancellationToken = default)
+        string actor, StorageEndpoints? endpoints = null, bool objectLock = true, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(adminSecretKey);
         RequireAdminKey(adminAccessKeyId, adminSecretKey);
@@ -60,13 +62,20 @@ public sealed partial class StorageSetupAssistant(ISecretStore secrets, Platform
 
         try
         {
-            await CreateBucketAsync(s3, backup, objectLock: true, cancellationToken).ConfigureAwait(false);
-            await s3.PutBucketVersioningAsync(new PutBucketVersioningRequest
+            await CreateBucketAsync(s3, backup, objectLock, cancellationToken).ConfigureAwait(false);
+            if (objectLock)
             {
-                BucketName = backup,
-                VersioningConfig = new S3BucketVersioningConfig { Status = VersionStatus.Enabled },
-            }, cancellationToken).ConfigureAwait(false);
-            steps.Add(new SetupStep($"Backup bucket {backup} with Object Lock and versioning", true));
+                await s3.PutBucketVersioningAsync(new PutBucketVersioningRequest
+                {
+                    BucketName = backup,
+                    VersioningConfig = new S3BucketVersioningConfig { Status = VersionStatus.Enabled },
+                }, cancellationToken).ConfigureAwait(false);
+                steps.Add(new SetupStep($"Backup bucket {backup} with Object Lock and versioning (immutable)", true));
+            }
+            else
+            {
+                steps.Add(new SetupStep($"Backup bucket {backup} without Object Lock and without versioning (deletable)", true));
+            }
 
             await CreateBucketAsync(s3, export, objectLock: false, cancellationToken).ConfigureAwait(false);
             await s3.PutLifecycleConfigurationAsync(new PutLifecycleConfigurationRequest
@@ -115,7 +124,7 @@ public sealed partial class StorageSetupAssistant(ISecretStore secrets, Platform
             }
 
             await settings.SetAsync(StorageSettings.SettingKey, new StorageSettings("wasabi", region, endpoints.S3ServiceUrl, backup, export,
-                "assistant", identities, null), actor, cancellationToken).ConfigureAwait(false);
+                "assistant", identities, null) { ObjectLock = objectLock }, actor, cancellationToken).ConfigureAwait(false);
             logger.LogInformation("Storage setup assistant created buckets and {Count} identities", identities.Count);
             return steps;
         }
@@ -137,7 +146,7 @@ public sealed partial class StorageSetupAssistant(ISecretStore secrets, Platform
 
     public async Task SaveManualAsync(string region, string backupBucket, string exportBucket,
         IReadOnlyDictionary<StorageRole, (string AccessKeyId, Secret SecretKey)> keys, string actor, string? serviceUrl = null,
-        CancellationToken cancellationToken = default)
+        bool objectLock = true, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(keys);
         if (!WasabiRegions.Eu.ContainsKey(region)) throw new StorageSetupException($"Region {region} is not an EU region.");
@@ -152,8 +161,8 @@ public sealed partial class StorageSetupAssistant(ISecretStore secrets, Platform
             await secrets.SetAsync(StorageSettings.SecretName(role), secret.Reveal().ToArray(), actor, cancellationToken).ConfigureAwait(false);
         }
         await settings.SetAsync(StorageSettings.SettingKey, new StorageSettings("wasabi", region, serviceUrl ?? WasabiRegions.ServiceUrl(region),
-            backupBucket, exportBucket, "manual", keys.ToDictionary(k => k.Key, k => new StorageIdentity(null, k.Value.AccessKeyId)), null),
-            actor, cancellationToken).ConfigureAwait(false);
+            backupBucket, exportBucket, "manual", keys.ToDictionary(k => k.Key, k => new StorageIdentity(null, k.Value.AccessKeyId)), null)
+            { ObjectLock = objectLock }, actor, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

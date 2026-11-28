@@ -1,0 +1,281 @@
+@page "/backup-data/{TenantId:guid}"
+@attribute [Authorize(Policy = "perm:" + Permissions.CustomersView)]
+@using Vaulty.Infrastructure.Retention
+@using Vaulty.Infrastructure.Tenants
+@using Vaulty.Workflows.Tenants
+@inject BackupDataService Data
+@inject BackupSelection Selection
+@inject IWorkflowStarter Workflows
+@inject CurrentAccess Current
+@inject DisplayTime Time
+@inject TimeProvider Clock
+@inject NavigationManager Navigation
+@inject IDialogService Dialogs
+@inject ISnackbar Snackbar
+
+<PageTitle>@(_tenant?.TenantName ?? "Backup data") · Vaulty</PageTitle>
+
+@if (!_loaded)
+{
+    <MudProgressLinear Indeterminate="true" Color="Color.Primary" Class="my-4" />
+}
+else if (_tenant is null)
+{
+    <PageHeader Title="Tenant not found" Crumbs="@([new Crumb("Backup data", "/backup-data"), new Crumb("Not found")])" />
+    <Section>
+        <EmptyState Title="This tenant does not exist or you have no access to it" Icon="@Icons.Material.Outlined.SearchOff">
+            <Actions><MudButton Variant="Variant.Outlined" Href="/backup-data">All backup data</MudButton></Actions>
+        </EmptyState>
+    </Section>
+}
+else
+{
+    <PageHeader Title="@_tenant.TenantName" Crumbs="@([new Crumb("Backup data", "/backup-data"), new Crumb(_tenant.TenantName)])"
+                Lede="@($"{_tenant.CustomerCode} {_tenant.CustomerName} · {ObjectLabels.Size(_tenant.StoredBytes)} stored")">
+        <Status>
+            <span class="vy-status @(_objectLock ? "succeeded" : "neutral")" title="@(_objectLock ? "Stored with Object Lock: cannot be changed or deleted before the lock ends." : "Stored without Object Lock: can be deleted from this page.")">
+                @(_objectLock ? "Immutable storage" : "Deletable storage")
+            </span>
+        </Status>
+        <Actions>
+            <MudButton Variant="Variant.Outlined" Href="@($"/tenants/{TenantId}")">Tenant</MudButton>
+            @if (_canDelete && Deletable.Any())
+            {
+                <MudButton Variant="Variant.Outlined" Color="Color.Error" Disabled="_busy" OnClick="@(() => DeleteAsync(Deletable.ToList(), stopFirst: false))">
+                    Delete data of all stopped backups (@Deletable.Count())
+                </MudButton>
+            }
+            @if (_canDelete && _canStop && _objects.Any(o => o.BackupActive))
+            {
+                <MudButton Variant="Variant.Text" Color="Color.Error" Disabled="_busy" OnClick="@(() => DeleteAsync(_objects.Where(o => !o.LegalHold && o.DeletedAt is null).ToList(), stopFirst: true))">
+                    Stop all backups and delete
+                </MudButton>
+            }
+        </Actions>
+    </PageHeader>
+
+    @if (_objectLock)
+    {
+        <Notice Tone="info">The storage is immutable. Backup data can be deleted from the moment its Object Lock ends; you can choose that date now.</Notice>
+    }
+
+    <Section Flush="true">
+        <MudTable Items="_objects" Dense="true" Hover="true" Elevation="0" Loading="_busy" LoadingProgressColor="Color.Primary" Breakpoint="Breakpoint.None"
+                  HorizontalScrollbar="true" T="BackupDataObject" MultiSelection="@_canDelete" @bind-SelectedItems="_selected">
+            <ToolBarContent>
+                @if (_selected.Count > 0)
+                {
+                    <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error" Disabled="@(_busy || _selected.Any(o => o.BackupActive))"
+                               OnClick="@(() => DeleteAsync(_selected.ToList(), stopFirst: false))">Delete data of @_selected.Count selected</MudButton>
+                    @if (_selected.Any(o => o.BackupActive))
+                    {
+                        <span class="vy-muted ml-2">Stop the backups of the selected objects first, or delete them one by one.</span>
+                    }
+                }
+            </ToolBarContent>
+            <HeaderContent>
+                <MudTh><MudTableSortLabel T="BackupDataObject" SortBy="@(o => ObjectLabels.Kind(o.Kind, o.SubKind))">Type</MudTableSortLabel></MudTh>
+                <MudTh><MudTableSortLabel T="BackupDataObject" SortBy="@(o => o.DisplayName)">Name</MudTableSortLabel></MudTh>
+                <MudTh>Backup</MudTh>
+                <MudTh><MudTableSortLabel T="BackupDataObject" SortBy="@(o => o.Snapshots)">Snapshots</MudTableSortLabel></MudTh>
+                <MudTh>Oldest</MudTh>
+                <MudTh>Newest</MudTh>
+                <MudTh>Items</MudTh>
+                @if (_objectLock)
+                {
+                    <MudTh>Locked until</MudTh>
+                }
+                <MudTh>Backup data</MudTh>
+                <MudTh><span class="vy-sr-only">Actions</span></MudTh>
+            </HeaderContent>
+            <RowTemplate>
+                <MudTd>@ObjectLabels.Kind(context.Kind, context.SubKind)</MudTd>
+                <MudTd>@context.DisplayName</MudTd>
+                <MudTd>
+                    @if (context.BackupActive)
+                    {
+                        <span class="vy-status succeeded">Backed up</span>
+                    }
+                    else
+                    {
+                        <span class="vy-status neutral">@StoppedLabel(context.State)</span>
+                    }
+                    @if (context.BackupRunning)
+                    {
+                        <span class="vy-status running ml-1">Backup running</span>
+                    }
+                </MudTd>
+                <MudTd>@context.Snapshots.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)</MudTd>
+                <MudTd>@Time.Absolute(context.OldestSnapshot)</MudTd>
+                <MudTd>@Time.Absolute(context.NewestSnapshot)</MudTd>
+                <MudTd>@(context.Items?.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) ?? "")</MudTd>
+                @if (_objectLock)
+                {
+                    <MudTd>@Time.Absolute(context.LockedUntil)</MudTd>
+                }
+                <MudTd>
+                    @if (context.DeletedAt is { } deleted)
+                    {
+                        <span class="vy-status neutral">Deleted @Time.Absolute(deleted)</span>
+                    }
+                    else if (context.DeletionAt is { } at)
+                    {
+                        <span class="vy-status partial">@(at <= Clock.GetUtcNow() ? "Being deleted" : $"Deleted from {Time.Absolute(at)}")</span>
+                    }
+                    else if (context.LegalHold)
+                    {
+                        <span class="vy-status neutral">On legal hold</span>
+                    }
+                    else
+                    {
+                        <span class="vy-muted">Kept</span>
+                    }
+                </MudTd>
+                <MudTd Style="text-align: right; white-space: nowrap">
+                    @if (_canDelete && context.DeletionPending && context.DeletionAt > Clock.GetUtcNow())
+                    {
+                        <MudButton Size="Size.Small" Variant="Variant.Text" Disabled="_busy" OnClick="@(() => WithdrawAsync(context))">Keep the data</MudButton>
+                    }
+                    else if (_canDelete && !context.LegalHold && context.DeletedAt is null && !context.DeletionPending)
+                    {
+                        @if (context.BackupActive)
+                        {
+                            @if (_canStop)
+                            {
+                                <MudButton Size="Size.Small" Variant="Variant.Text" Color="Color.Error" Disabled="_busy"
+                                           OnClick="@(() => DeleteAsync([context], stopFirst: true))">Stop backup and delete…</MudButton>
+                            }
+                        }
+                        else
+                        {
+                            <MudButton Size="Size.Small" Variant="Variant.Text" Color="Color.Error" Disabled="_busy"
+                                       OnClick="@(() => DeleteAsync([context], stopFirst: false))">Delete data…</MudButton>
+                        }
+                    }
+                </MudTd>
+            </RowTemplate>
+            <NoRecordsContent>
+                <EmptyState Title="This tenant holds no backup data" Icon="@Icons.Material.Outlined.Inventory2" Compact="true" />
+            </NoRecordsContent>
+        </MudTable>
+    </Section>
+}
+
+@code {
+    [Parameter] public Guid TenantId { get; set; }
+    [CascadingParameter] private Task<AuthenticationState> AuthenticationState { get; set; } = default!;
+
+    private BackupDataTenant? _tenant;
+    private IReadOnlyList<BackupDataObject> _objects = [];
+    private HashSet<BackupDataObject> _selected = [];
+    private bool _loaded;
+    private bool _busy;
+    private bool _objectLock = true;
+    private bool _canDelete;
+    private bool _canStop;
+
+    /// <summary>Objects whose backups are stopped and whose data can be deleted from this page.</summary>
+    private IEnumerable<BackupDataObject> Deletable =>
+        _objects.Where(o => !o.BackupActive && !o.LegalHold && o.DeletedAt is null && !o.DeletionPending && o.Snapshots > 0);
+
+    private static string StoppedLabel(string state) => state switch
+    {
+        "source_deleted" => "Source deleted",
+        "paused" => "Paused",
+        "not_protected" => "Not protected",
+        _ => "Excluded",
+    };
+
+    protected override async Task OnInitializedAsync()
+    {
+        await Time.LoadAsync();
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        var access = await Current.GetAsync((await AuthenticationState).User);
+        _objectLock = await Data.ObjectLockAsync();
+        (_tenant, _objects) = await Data.ObjectsAsync(access, TenantId);
+        if (_tenant is not null)
+        {
+            _canDelete = access.AllowsTenant(Permissions.BackupDataDelete, _tenant.CustomerId, TenantId);
+            _canStop = access.AllowsTenant(Permissions.PoliciesManage, _tenant.CustomerId, TenantId);
+        }
+        _selected = _objects.Where(o => _selected.Any(s => s.Id == o.Id)).ToHashSet();
+        _loaded = true;
+    }
+
+    private bool StepUpFresh(System.Security.Claims.ClaimsPrincipal user) => VaultyWebSetup.HasFreshStepUp(user, Clock);
+
+    private async Task DeleteAsync(List<BackupDataObject> objects, bool stopFirst)
+    {
+        objects = objects.Where(o => !o.LegalHold && o.DeletedAt is null && (stopFirst || !o.BackupActive)).ToList();
+        if (objects.Count == 0 || _tenant is null) return;
+        var user = (await AuthenticationState).User;
+        var access = await Current.GetAsync(user);
+        var ids = objects.Select(o => o.Id).ToList();
+        var info = await Data.DeletionInfoAsync(access, TenantId, ids);
+        var subject = objects.Count == 1 ? objects[0].DisplayName : $"{objects.Count} protected objects";
+        var stopping = objects.Count(o => o.BackupActive);
+        var choice = await Dialogs.AskBackupDataDeletionAsync(
+            stopFirst ? $"Stop backing up {subject} and delete its backup data?" : $"Delete the backup data of {subject}?",
+            stopFirst ? $"Running backups stop now and no new backups are made{(stopping < objects.Count ? $" ({stopping} of {objects.Count} are still backed up)" : "")}." : null,
+            subject, info.EarliestAt, stepUp: !StepUpFresh(user));
+        if (choice is not { Delete: true }) return;
+        if (!StepUpFresh(user))
+        {
+            Navigation.NavigateTo($"/account/confirm?returnUrl={Uri.EscapeDataString($"/backup-data/{TenantId}")}", forceLoad: true);
+            return;
+        }
+        _busy = true;
+        try
+        {
+            if (stopFirst && stopping > 0)
+            {
+                var active = objects.Where(o => o.BackupActive).Select(o => o.Id).ToList();
+                await Selection.SetAsync(access, true, TenantId, active, include: false);
+                foreach (var (workflowId, runId) in await Selection.RunningBackupsToStopAsync(access, TenantId, active))
+                {
+                    await Workflows.CancelAsync(workflowId, runId);
+                }
+            }
+            var dueNow = await Data.RequestDeletionAsync(access, true, TenantId, ids, choice.At);
+            if (dueNow) await Workflows.StartBackupDataDeletionAsync(access.OrganizationId, TenantId);
+            Snackbar.Add(dueNow
+                    ? $"The backup data of {subject} is being deleted. A backup that is still finishing can delay it by a few minutes."
+                    : $"The backup data of {subject} is deleted from {Time.Absolute(choice.At)}. Until then you can keep it after all.",
+                Severity.Success);
+            _selected.Clear();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Vaulty.Infrastructure.Restore.StepUpRequiredException)
+        {
+            Snackbar.Add(ex.Message, Severity.Warning);
+        }
+        finally
+        {
+            _busy = false;
+            await LoadAsync();
+        }
+    }
+
+    private async Task WithdrawAsync(BackupDataObject item)
+    {
+        _busy = true;
+        try
+        {
+            var access = await Current.GetAsync((await AuthenticationState).User);
+            var kept = await Data.WithdrawDeletionAsync(access, TenantId, [item.Id]);
+            Snackbar.Add(kept > 0 ? $"The backup data of {item.DisplayName} is kept." : "The deletion already happened or was withdrawn.", kept > 0 ? Severity.Success : Severity.Info);
+        }
+        catch (InvalidOperationException ex)
+        {
+            Snackbar.Add(ex.Message, Severity.Warning);
+        }
+        finally
+        {
+            _busy = false;
+            await LoadAsync();
+        }
+    }
+}

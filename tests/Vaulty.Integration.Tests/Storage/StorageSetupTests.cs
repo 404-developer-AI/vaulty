@@ -123,6 +123,43 @@ public sealed class StorageSetupTests(PostgresDatabase db) : IClassFixture<Postg
         Assert.Null(await secrets.GetAsync("storage.admin"));
     }
 
+    [PostgresFact]
+    public async Task For_deletable_storage_the_assistant_creates_the_backup_bucket_without_Object_Lock_and_without_versioning()
+    {
+        MockProvider();
+        await using var dataSource = VaultyDataSource.Create(db.Api);
+        var secrets = new PostgresSecretStore(dataSource, new SecretCipher(RandomNumberGenerator.GetBytes(32), "host-a"), TimeProvider.System, TimeSpan.Zero);
+        var settings = new PlatformSettings(dataSource);
+        var assistant = new StorageSetupAssistant(secrets, settings, new CapturingLogger());
+        using var admin = new Secret("storage.admin", 0, "EXAMPLEADMINSECRET"u8);
+
+        var steps = await assistant.RunAsync("eu-central-2", "vaulty-del", "EXAMPLEADMINKEY", admin, "test", new StorageEndpoints(_s3.Url!, _iam.Url!),
+            objectLock: false);
+
+        Assert.Equal(5, steps.Count);
+        Assert.Contains(steps, s => s.Description.Contains("without Object Lock", StringComparison.Ordinal));
+        var s3 = _s3.LogEntries.Select(e => e.RequestMessage!).ToList();
+        var createBackup = s3.Single(r => r.Path.TrimEnd('/') == "/vaulty-del-backup" && (r.Query is null || r.Query.Count == 0));
+        Assert.False(createBackup.Headers!.TryGetValue("x-amz-bucket-object-lock-enabled", out var lockHeader) && lockHeader.Single() == "true");
+        Assert.DoesNotContain(s3, r => r.Query?.ContainsKey("versioning") == true);
+        // The identities keep the same least-privilege policies: the worker still cannot delete.
+        var iam = _iam.LogEntries.Select(e => WebUtility.UrlDecode(e.RequestMessage!.Body!)).ToList();
+        Assert.Contains(iam, b => b.Contains("PolicyDocument=" + StoragePolicies.For(StorageRole.Worker, "vaulty-del-backup", "vaulty-del-export"), StringComparison.Ordinal));
+
+        var stored = await settings.GetAsync<StorageSettings>(StorageSettings.SettingKey);
+        Assert.False(stored!.ObjectLock);
+    }
+
+    [Fact]
+    public void Settings_saved_before_the_storage_choice_existed_are_immutable()
+    {
+        var old = """{"provider":"wasabi","region":"eu-central-2","service_url":"https://s3.example.com","backup_bucket":"b","export_bucket":"e","mode":"assistant","identities":{},"last_test":null}""";
+        var settings = System.Text.Json.JsonSerializer.Deserialize<StorageSettings>(old);
+        Assert.True(settings!.ObjectLock);
+        var deletable = PlatformSettings.Serialize(settings with { ObjectLock = false });
+        Assert.Contains("\"object_lock\":false", deletable, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Policies_deny_deletes_to_the_worker_and_writes_to_garbage_collection()
     {
@@ -198,6 +235,43 @@ public sealed class StorageConnectionTestTests
         Assert.Equal(6, result.Checks.Count);
         Assert.All(result.Checks, c => Assert.True(c.Passed, $"{c.Name}: {c.Detail}"));
         Assert.True((Settings with { LastTest = result }).Ready);
+    }
+
+    [Fact]
+    public async Task Deletable_storage_passes_when_the_backup_bucket_has_neither_lock_nor_versioning()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var start = clock.GetUtcNow();
+        var deletable = Settings with { ObjectLock = false };
+        var result = await new StorageConnectionTest(clock, (wait, _) =>
+        {
+            clock.Advance(wait);
+            return Task.CompletedTask;
+        }).RunAsync(deletable, new FakeInspector(backupLocked: false, versioning: false, clock: clock));
+
+        Assert.Equal(6, result.Checks.Count);
+        Assert.All(result.Checks, c => Assert.True(c.Passed, $"{c.Name}: {c.Detail}"));
+        Assert.Equal(start, clock.GetUtcNow()); // nothing to wait for: the test object has no lock
+        Assert.True((deletable with { LastTest = result }).Ready);
+    }
+
+    [Theory]
+    [InlineData("backup-locked", "No Object Lock on the backup bucket (deletable storage)")]
+    [InlineData("versioning", "No versioning on the backup bucket (deletable storage)")]
+    [InlineData("worker-deletes", "The worker cannot delete")]
+    public async Task Deletable_storage_on_a_bucket_that_does_not_match_is_refused(string failure, string failedCheck)
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var deletable = Settings with { ObjectLock = false };
+        var inspector = new FakeInspector(backupLocked: failure == "backup-locked", versioning: failure == "versioning", workerCanDelete: failure == "worker-deletes",
+            clock: clock);
+        var result = await new StorageConnectionTest(clock, (wait, _) =>
+        {
+            clock.Advance(wait);
+            return Task.CompletedTask;
+        }).RunAsync(deletable, inspector);
+        Assert.False(result.Checks.Single(c => c.Name == failedCheck).Passed);
+        Assert.False((deletable with { LastTest = result }).Ready);
     }
 
     [Theory]

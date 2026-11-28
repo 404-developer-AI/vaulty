@@ -11,7 +11,7 @@
 
 <PageTitle>Storage · Vaulty</PageTitle>
 
-<PageHeader Title="Storage" Lede="Backups are stored immutably in the EU: every object is locked until its retention ends, and nobody, including Vaulty and the storage provider, can delete it earlier. Keys are encrypted with the software key wrapper (the key encryption key is derived from this server's master key).">
+<PageHeader Title="Storage" Lede="@Lede">
     <Status>
         @if (_settings is { } s)
         {
@@ -40,6 +40,7 @@
     <Section Title="Current configuration">
         <MudSimpleTable Dense="true" Elevation="0">
             <tbody>
+                <tr><td>Storage</td><td>@(current.ObjectLock ? "Immutable (Object Lock in compliance mode and versioning)" : "Deletable (no Object Lock, no versioning)")</td></tr>
                 <tr><td>Region</td><td>@current.Region (@(WasabiRegions.Eu.GetValueOrDefault(current.Region) ?? "unknown"))</td></tr>
                 <tr><td>Backup bucket</td><td>@current.BackupBucket</td></tr>
                 <tr><td>Export bucket</td><td>@current.ExportBucket</td></tr>
@@ -85,10 +86,17 @@
     <MudTabPanel Text="Setup assistant">
         <div class="pa-4">
             <p class="vy-muted">
-                Enter an access key of the storage account with administrative rights. Vaulty creates the backup bucket with Object Lock,
-                the export bucket, and three identities with only the rights they need. The administrative key is used once and not stored;
-                delete or rotate it at the provider afterwards.
+                Enter an access key of the storage account with administrative rights. Vaulty creates the backup bucket, the export bucket,
+                and three identities with only the rights they need. The administrative key is used once and not stored; delete or rotate it
+                at the provider afterwards.
             </p>
+            <MudRadioGroup T="bool" @bind-Value="_objectLock" Class="mb-3">
+                <div><MudRadio T="bool" Value="true" Color="Color.Primary">Immutable storage (recommended)</MudRadio></div>
+                <div class="vy-muted ml-9 mb-2">The backup bucket gets Object Lock in compliance mode and versioning. Nobody, including Vaulty and the storage provider, can change or delete backup data before its retention ends, also not with a stolen administrator account.</div>
+                <div><MudRadio T="bool" Value="false" Color="Color.Error">Deletable storage</MudRadio></div>
+                <div class="vy-muted ml-9">The backup bucket has no Object Lock and no versioning. An administrator can delete the backup data of a customer that leaves, at once or from a date. Backup data is then only as safe as the administrator accounts.</div>
+            </MudRadioGroup>
+            <Notice Tone="neutral">The choice is made when the bucket is created and cannot be changed afterwards for that bucket.</Notice>
             <MudGrid Spacing="2">
                 <MudItem xs="12" md="3">
                     <MudSelect T="string" @bind-Value="_region" Label="Region">
@@ -111,7 +119,14 @@
     </MudTabPanel>
     <MudTabPanel Text="Existing buckets">
         <div class="pa-4">
-            <p class="vy-muted">Enter buckets you created yourself (the backup bucket with Object Lock in compliance mode and versioning) and one key per identity.</p>
+            <p class="vy-muted">Enter buckets you created yourself and one key per identity. For immutable storage the backup bucket needs Object Lock in compliance mode and versioning; for deletable storage it must have neither. The connection test checks this.</p>
+            <MudRadioGroup T="bool" @bind-Value="_objectLock" Class="mb-3">
+                <div><MudRadio T="bool" Value="true" Color="Color.Primary">Immutable storage (recommended)</MudRadio></div>
+                <div class="vy-muted ml-9 mb-2">The backup bucket gets Object Lock in compliance mode and versioning. Nobody, including Vaulty and the storage provider, can change or delete backup data before its retention ends, also not with a stolen administrator account.</div>
+                <div><MudRadio T="bool" Value="false" Color="Color.Error">Deletable storage</MudRadio></div>
+                <div class="vy-muted ml-9">The backup bucket has no Object Lock and no versioning. An administrator can delete the backup data of a customer that leaves, at once or from a date. Backup data is then only as safe as the administrator accounts.</div>
+            </MudRadioGroup>
+            <Notice Tone="neutral">The choice is made when the bucket is created and cannot be changed afterwards for that bucket.</Notice>
             <MudGrid Spacing="2">
                 <MudItem xs="12" md="4">
                     <MudSelect T="string" @bind-Value="_region" Label="Region">
@@ -167,7 +182,12 @@
     private readonly Dictionary<StorageRole, string?> _manualSecrets = Enum.GetValues<StorageRole>().ToDictionary(r => r, _ => (string?)null);
     private IReadOnlyList<SetupStep> _steps = [];
     private bool _busy;
+    private bool _objectLock = true;
     private string _actor = "user";
+
+    private string Lede => _settings is { ObjectLock: false }
+        ? "Backups are stored in the EU in deletable storage: the backup bucket has no Object Lock, so an administrator can delete backup data under Backup data. Keys are encrypted with the software key wrapper (the key encryption key is derived from this server's master key)."
+        : "Backups are stored immutably in the EU: every object is locked until its retention ends, and nobody, including Vaulty and the storage provider, can delete it earlier. Keys are encrypted with the software key wrapper (the key encryption key is derived from this server's master key).";
 
     private static string RoleLabel(StorageRole role) => role switch
     {
@@ -180,7 +200,7 @@
     {
         _actor = $"user:{VaultyWebSetup.UserId((await AuthenticationState).User)}";
         _settings = await Settings.GetAsync<StorageSettings>(StorageSettings.SettingKey);
-        if (_settings is not null) _region = _settings.Region;
+        if (_settings is not null) (_region, _objectLock) = (_settings.Region, _settings.ObjectLock);
     }
 
     private async Task<bool> ConfirmedAsync()
@@ -206,7 +226,7 @@
         using var adminSecret = new Secret("storage.admin", 0, System.Text.Encoding.UTF8.GetBytes(_adminSecret ?? ""));
         try
         {
-            _steps = await Assistant.RunAsync(_region, (_prefix ?? "").Trim(), (_adminKeyId ?? "").Trim(), adminSecret, _actor);
+            _steps = await Assistant.RunAsync(_region, (_prefix ?? "").Trim(), (_adminKeyId ?? "").Trim(), adminSecret, _actor, objectLock: _objectLock);
             Snackbar.Add("Buckets and identities created. Delete or rotate the administrative key at the provider, then test the connection.", Severity.Success);
             _settings = await Settings.GetAsync<StorageSettings>(StorageSettings.SettingKey);
         }
@@ -230,7 +250,7 @@
             r => ((_manualIds[r] ?? "").Trim(), new Secret("storage.manual", 0, System.Text.Encoding.UTF8.GetBytes(_manualSecrets[r] ?? ""))));
         try
         {
-            await Assistant.SaveManualAsync(_region, (_backupBucket ?? "").Trim(), (_exportBucket ?? "").Trim(), keys, _actor);
+            await Assistant.SaveManualAsync(_region, (_backupBucket ?? "").Trim(), (_exportBucket ?? "").Trim(), keys, _actor, objectLock: _objectLock);
             _settings = await Settings.GetAsync<StorageSettings>(StorageSettings.SettingKey);
             Snackbar.Add("Saved. Test the connection next.", Severity.Success);
         }

@@ -7,6 +7,26 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- Deletable storage as a choice next to immutable storage (Settings > Storage), for the whole organization and made when
+  the buckets are created: the setup assistant then creates the backup bucket without Object Lock and without
+  versioning, and the connection test checks that the bucket matches the choice. Immutable storage stays the default and
+  the recommendation; settings saved before the choice existed are immutable.
+- Backup data (in the menu): per tenant what is stored, and per protected object whether its backups still run, a
+  backup is running, its snapshots, items, Object Lock and what happens to its data.
+- Deleting backup data with the new permission "Delete backup data" (`backupdata.delete`, held by Organization admin),
+  a second factor and "Confirm it's you": for protected objects whose backups are stopped, at once, after a number of
+  days or from a date, per object or for a whole tenant ("Stop all backups and delete"). Excluding objects from backup
+  asks whether to keep their data or delete it. With immutable storage nothing can be deleted before the Object Lock of
+  the object's snapshots ends; the earliest date is shown and can be chosen. A deletion that has not happened yet can be
+  withdrawn, selecting the object for backup again withdraws it as well, and a legal hold refuses it or, placed later,
+  stops it. Requests and withdrawals are in the audit log, and so is every object whose data was deleted.
+- Garbage collection deletes requested backup data under its own identity: from the chosen date every snapshot of the
+  object ends whatever its retention, what no other snapshot needs is removed, the object's item rows and failure
+  records go, and a later backup starts from scratch. Deleting now starts it at once and retries while a backup of the
+  tenant is still finishing. A run with requested deletions is not held back by the kill switch. With deletable storage
+  the recorded lock dates are not binding.
+- A tenant whose backup data was all deleted holds no backups any more and can be removed at once.
+
 - Dashboards per role (Settings > Dashboards). A user sees the first published dashboard in the order that is linked to
   one of their roles, or the default; "Needs attention" always stands above it and is never a tile. Tiles: protection
   summary, open alerts, customers and tenants, recent jobs and a note, each needing its own permission and each

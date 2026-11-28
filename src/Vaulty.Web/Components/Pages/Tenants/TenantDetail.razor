@@ -10,6 +10,7 @@
 @inject TenantService TenantService
 @inject TenantDeletion Deletion
 @inject BackupSelection Selection
+@inject BackupDataService BackupData
 @inject LegalHold Holds
 @inject DashboardService Dashboards
 @inject DisplayTime Time
@@ -503,6 +504,7 @@ else
     private bool _canChangeRetention;
     private bool _canHold;
     private bool _canDelete;
+    private bool _canDeleteData;
     private TenantDeletionState? _deletion;
     private bool _protectNew;
     private bool _correcting;
@@ -609,6 +611,7 @@ else
         _canChangeRetention = access.AllowsTenant(Permissions.RetentionManage, tenant.CustomerId, tenant.Id);
         _canHold = access.AllowsTenant(Permissions.LegalHoldManage, tenant.CustomerId, tenant.Id);
         _canDelete = access.AllowsTenant(Permissions.TenantsDelete, tenant.CustomerId, tenant.Id);
+        _canDeleteData = access.AllowsTenant(Permissions.BackupDataDelete, tenant.CustomerId, tenant.Id);
         _columns = await ColumnLayouts.ForUserAsync(access, Vaulty.Core.Dashboards.ColumnCatalog.Objects);
         _objects = await TenantService.ProtectedObjectsAsync(_organizationId, TenantId);
         _deletion = await Deletion.StateAsync(access, TenantId);
@@ -783,17 +786,52 @@ else
 
     private async Task SetSelectionAsync(List<Guid> ids, bool include)
     {
+        DeleteBackupDataDialog.Choice? deletion = null;
         if (!include && ids.Count > 0)
         {
             var name = ids.Count == 1 ? _objects.FirstOrDefault(o => o.Id == ids[0])?.DisplayName : null;
-            var confirmed = await Dialogs.ConfirmAsync(name is null ? $"Exclude {ids.Count} protected objects from backup?" : $"Exclude {name} from backup?",
-                "Running backups stop now and no new backups are made. The snapshots end with their retention and the data is then removed; selecting them again before then keeps everything.",
-                "Exclude", danger: true, stepUp: await NeedsStepUpAsync(), cancelText: "Keep backing up");
-            if (!confirmed) return;
+            var title = name is null ? $"Exclude {ids.Count} protected objects from backup?" : $"Exclude {name} from backup?";
+            const string Stops = "Running backups stop now and no new backups are made.";
+            if (_canDeleteData)
+            {
+                // Stopping backups is the moment to choose what happens to the data: kept until retention ends, or deleted.
+                var info = await BackupData.DeletionInfoAsync(await Current.GetAsync((await AuthenticationState).User), TenantId, ids);
+                deletion = await Dialogs.AskBackupDataDeletionAsync(title, Stops, name ?? $"{ids.Count} protected objects", info.EarliestAt,
+                    await NeedsStepUpAsync(), offerKeep: true,
+                    keepText: "The snapshots end with their retention, then the data is removed. Selecting them again before then keeps everything.");
+                if (deletion is null) return;
+            }
+            else
+            {
+                var confirmed = await Dialogs.ConfirmAsync(title,
+                    $"{Stops} The snapshots end with their retention and the data is then removed; selecting them again before then keeps everything.",
+                    "Exclude", danger: true, stepUp: await NeedsStepUpAsync(), cancelText: "Keep backing up");
+                if (!confirmed) return;
+            }
         }
         await SelectionStepAsync(async (access, fresh) =>
         {
             var changed = await Selection.SetAsync(access, fresh, TenantId, ids, include);
+            string? deleted = null;
+            if (!include && deletion is { Delete: true })
+            {
+                // The objects are excluded now (or were already); their backup data goes at once or from the chosen date.
+                try
+                {
+                    if (await BackupData.RequestDeletionAsync(access, fresh, TenantId, ids, deletion.At))
+                    {
+                        await Workflows.StartBackupDataDeletionAsync(access.OrganizationId, TenantId);
+                    }
+                    deleted = deletion.At is { } at
+                        ? $"Their backup data is deleted from {Time.Absolute(at)}; until then you can keep it under Backup data."
+                        : "Their backup data is being deleted.";
+                }
+                catch (InvalidOperationException ex) when (ex is not Vaulty.Infrastructure.Access.AccessException)
+                {
+                    Snackbar.Add($"Excluded, but the backup data is kept: {ex.Message}", Severity.Warning);
+                    deleted = "";
+                }
+            }
             var stopped = 0;
             if (!include && changed > 0)
             {
@@ -806,7 +844,7 @@ else
             }
             Snackbar.Add(changed == 0 ? "Nothing to change." : include ? $"{changed} selected for backup; their first backup starts shortly."
                 : $"{changed} excluded from backup{(stopped > 0 ? $"; {stopped} running {(stopped == 1 ? "backup was" : "backups were")} stopped" : "")}. " +
-                  "Their data is removed once retention and its lock end, unless you select them again.",
+                  (deleted ?? "Their data is removed once retention and its lock end, unless you select them again."),
                 changed == 0 ? Severity.Info : Severity.Success);
         });
     }

@@ -14,10 +14,10 @@ public sealed class S3ObjectStoreTests : IDisposable
     private readonly WireMockServer _server = WireMockServer.Start();
     private readonly List<TimeSpan> _waits = [];
 
-    private S3ObjectStore Store(int maxAttempts = 8)
+    private S3ObjectStore Store(int maxAttempts = 8, bool objectLock = true)
     {
         using var secret = new Secret("storage.test.secret", 1, "EXAMPLESECRETKEY"u8);
-        return new S3ObjectStore(new S3StoreSettings(_server.Url!, "eu-central-2", Bucket, "EXAMPLEACCESSKEY") { MaxAttempts = maxAttempts },
+        return new S3ObjectStore(new S3StoreSettings(_server.Url!, "eu-central-2", Bucket, "EXAMPLEACCESSKEY") { MaxAttempts = maxAttempts, ObjectLock = objectLock },
             secret, delay: (wait, _) =>
             {
                 _waits.Add(wait);
@@ -53,6 +53,23 @@ public sealed class S3ObjectStoreTests : IDisposable
         Assert.Equal("COMPLIANCE", put.Headers!["x-amz-object-lock-mode"].Single());
         Assert.StartsWith("2027-03-01T00:00:00", put.Headers!["x-amz-object-lock-retain-until-date"].Single(), StringComparison.Ordinal);
         Assert.Equal(Convert.ToBase64String(MD5.HashData(data)), put.Headers!["Content-MD5"].Single());
+    }
+
+    [Fact]
+    public async Task On_a_bucket_without_Object_Lock_a_put_carries_no_retention()
+    {
+        var data = "pack bytes"u8.ToArray();
+        var path = $"/{Bucket}/tenants/t/packs/aa/y.pack";
+        _server.Given(Request.Create().WithPath(path).UsingHead()).RespondWith(Response.Create().WithStatusCode(404));
+        _server.Given(Request.Create().WithPath(path).UsingPut()).RespondWith(Response.Create().WithStatusCode(200).WithHeader("ETag", $"\"{Md5Hex(data)}\""));
+
+        using var store = Store(objectLock: false);
+        var info = await store.PutAsync("tenants/t/packs/aa/y.pack", new MemoryStream(data), new ObjectPutOptions(DateTimeOffset.UtcNow.AddDays(120)));
+
+        Assert.Null(info.LockUntil);
+        var put = _server.LogEntries.Last(e => e.RequestMessage!.Method == "PUT").RequestMessage!;
+        Assert.False(put.Headers!.ContainsKey("x-amz-object-lock-mode"));
+        Assert.False(put.Headers.ContainsKey("x-amz-object-lock-retain-until-date"));
     }
 
     [Fact]

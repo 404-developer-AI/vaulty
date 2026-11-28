@@ -13,6 +13,7 @@ namespace Vaulty.Infrastructure.Tenants;
 /// Which mailboxes and drives of a tenant are backed up, and whether newly found ones are backed up at once. Excluding an
 /// object, or no longer backing up new ones automatically, lowers protection: it needs a fresh step-up and is audited, so
 /// a taken-over session cannot quietly stop backups. Snapshots of an excluded object are kept until their retention ends.
+/// Selecting an object again withdraws a deletion of its backup data that has not happened yet.
 /// </summary>
 public sealed class BackupSelection(NpgsqlDataSource dataSource, TimeProvider clock)
 {
@@ -39,7 +40,8 @@ public sealed class BackupSelection(NpgsqlDataSource dataSource, TimeProvider cl
         var ids = objectIds.Distinct().ToArray();
         var changed = (await session.Connection.QueryAsync<Guid>(new CommandDefinition(include
             ? """
-              UPDATE vaulty.protected_objects SET state = 'active', next_run_at = coalesce(next_run_at, @now)
+              UPDATE vaulty.protected_objects SET state = 'active', next_run_at = coalesce(next_run_at, @now),
+                     data_deletion_at = NULL, data_deletion_requested_at = NULL, data_deletion_requested_by = NULL, data_deleted_at = NULL
                WHERE tenant_id = @tenantId AND id = ANY(@ids) AND state IN ('excluded', 'paused')
               RETURNING id
               """

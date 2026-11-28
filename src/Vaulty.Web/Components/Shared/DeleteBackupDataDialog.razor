@@ -1,0 +1,129 @@
+@* What happens to the backup data of protected objects: kept (when backups are being stopped), deleted at once, after a
+   number of days or from a date. With immutable storage no choice can come before the Object Lock ends. Deleting needs
+   an explicit acknowledgement, because deleted backup data cannot be brought back. *@
+@inject TimeProvider Clock
+@inject DisplayTime Time
+
+<MudDialog>
+    <TitleContent>
+        <div class="d-flex align-center gap-2">
+            <MudIcon Icon="@Icons.Material.Outlined.WarningAmber" Style="color: var(--vy-error)" />
+            <span>@Title</span>
+        </div>
+    </TitleContent>
+    <DialogContent>
+        <div style="max-width: 560px">
+            @if (!string.IsNullOrEmpty(Message))
+            {
+                <p class="mt-0">@Message</p>
+            }
+            <MudRadioGroup T="string" @bind-Value="_choice">
+                @if (OfferKeep)
+                {
+                    <div><MudRadio T="string" Value="@("keep")" Color="Color.Primary">Keep the backup data</MudRadio></div>
+                    <div class="vy-muted ml-9 mb-2">@KeepText</div>
+                }
+                <div><MudRadio T="string" Value="@("now")" Color="Color.Error" Disabled="@(EarliestAt is not null)">Delete the backup data now</MudRadio></div>
+                @if (EarliestAt is { } earliest)
+                {
+                    <div class="vy-muted ml-9 mb-2">Not possible: the storage is immutable and this data is locked until @Time.Absolute(earliest).</div>
+                }
+                <div class="d-flex align-center flex-wrap gap-2">
+                    <MudRadio T="string" Value="@("days")" Color="Color.Error">Delete after</MudRadio>
+                    <MudNumericField T="int" @bind-Value="_days" Min="1" Max="3650" Variant="Variant.Outlined" Margin="Margin.Dense" Style="width: 110px"
+                                     Disabled="@(_choice != "days")" aria-label="Number of days" />
+                    <span>days</span>
+                </div>
+                <div class="d-flex align-center flex-wrap gap-2 mt-1">
+                    <MudRadio T="string" Value="@("date")" Color="Color.Error">Delete on</MudRadio>
+                    <MudDatePicker @bind-Date="_date" MinDate="@MinDate" Variant="Variant.Outlined" Margin="Margin.Dense" Style="width: 170px"
+                                   DateFormat="d MMM yyyy" Disabled="@(_choice != "date")" aria-label="Date" />
+                </div>
+            </MudRadioGroup>
+
+            @if (Deleting)
+            {
+                @if (Problem is { } problem)
+                {
+                    <Notice Tone="warning" Class="mt-3">@problem</Notice>
+                }
+                else
+                {
+                    <Notice Tone="error" Class="mt-3">
+                        @(DeleteAt is { } at && at > Clock.GetUtcNow() ? $"The backup data of {Subject} is deleted from {Time.Absolute(at)}. Until then you can keep it after all." : $"The backup data of {Subject} is deleted now.")
+                        Deleted backup data cannot be restored or brought back.
+                    </Notice>
+                }
+                <MudCheckBox T="bool" @bind-Value="_understood" Color="Color.Error" Class="mt-1">I understand that deleted backup data cannot be brought back</MudCheckBox>
+            }
+            @if (StepUp)
+            {
+                <Notice Tone="neutral">Next, confirm it's you with your passkey or authenticator app.</Notice>
+            }
+        </div>
+    </DialogContent>
+    <DialogActions>
+        <MudButton Variant="Variant.Text" OnClick="@(() => Dialog.Cancel())">Cancel</MudButton>
+        <MudButton Variant="Variant.Filled" Color="@(Deleting ? Color.Error : Color.Primary)" Disabled="@(!CanConfirm)" OnClick="Confirm">@ConfirmLabel</MudButton>
+    </DialogActions>
+</MudDialog>
+
+@code {
+    /// <summary>The choice made: <see cref="Delete"/> false keeps the data; <see cref="At"/> null deletes it now.</summary>
+    public sealed record Choice(bool Delete, DateTimeOffset? At);
+
+    [CascadingParameter] private IMudDialogInstance Dialog { get; set; } = default!;
+
+    [Parameter] public string Title { get; set; } = "Delete backup data?";
+    [Parameter] public string? Message { get; set; }
+    /// <summary>"Mailbox of Ann" or "3 protected objects", in the sentences of the dialog.</summary>
+    [Parameter] public string Subject { get; set; } = "these protected objects";
+    /// <summary>Backups are being stopped: keeping the data is the first choice.</summary>
+    [Parameter] public bool OfferKeep { get; set; }
+    [Parameter] public string KeepText { get; set; } = "The snapshots end with their retention, then the data is removed.";
+    [Parameter] public string KeepLabel { get; set; } = "Exclude";
+    /// <summary>Immutable storage with data that is still locked: nothing can be deleted before this moment.</summary>
+    [Parameter] public DateTimeOffset? EarliestAt { get; set; }
+    [Parameter] public bool StepUp { get; set; }
+
+    private string _choice = "keep";
+    private int _days = 30;
+    private DateTime? _date;
+    private bool _understood;
+
+    protected override void OnInitialized()
+    {
+        _choice = OfferKeep ? "keep" : EarliestAt is null ? "now" : "date";
+        _date = (EarliestAt ?? Clock.GetUtcNow().AddDays(30)).UtcDateTime.Date.AddDays(EarliestAt is null ? 0 : 1);
+    }
+
+    private DateTime MinDate => (EarliestAt ?? Clock.GetUtcNow()).UtcDateTime.Date;
+
+    private bool Deleting => _choice != "keep";
+
+    /// <summary>The moment the data is deleted; null for now.</summary>
+    private DateTimeOffset? DeleteAt => _choice switch
+    {
+        "days" => Clock.GetUtcNow().AddDays(_days),
+        // A date means from the start of that day (UTC), but never before the lock ends.
+        "date" when _date is { } d => Max(new DateTimeOffset(DateTime.SpecifyKind(d.Date, DateTimeKind.Utc)), EarliestAt),
+        _ => null,
+    };
+
+    private static DateTimeOffset Max(DateTimeOffset value, DateTimeOffset? floor) => floor is { } f && f > value ? f : value;
+
+    private string? Problem => _choice switch
+    {
+        "now" when EarliestAt is not null => "The data is locked; choose a date.",
+        "days" when _days < 1 => "Choose at least one day.",
+        "days" when EarliestAt is { } e && DeleteAt < e => $"The data is locked until {Time.Absolute(e)}. Choose at least {Math.Ceiling((e - Clock.GetUtcNow()).TotalDays):0} days, or a date.",
+        "date" when _date is null => "Choose a date.",
+        _ => null,
+    };
+
+    private bool CanConfirm => !Deleting || (Problem is null && _understood);
+
+    private string ConfirmLabel => !Deleting ? KeepLabel : DeleteAt is null ? (OfferKeep ? $"{KeepLabel} and delete" : "Delete now") : (OfferKeep ? $"{KeepLabel} and delete later" : "Delete later");
+
+    private void Confirm() => Dialog.Close(DialogResult.Ok(new Choice(Deleting, Deleting ? DeleteAt : null)));
+}

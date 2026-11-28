@@ -34,6 +34,7 @@ internal sealed class MemoryBackupStorage(InMemoryObjectStore store) : IBackupSt
 {
     public Task<IObjectStore> WorkerStoreAsync(CancellationToken cancellationToken = default) => Task.FromResult<IObjectStore>(store);
     public Task<bool> ReadyAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+    public Task<bool> ObjectLockAsync(CancellationToken cancellationToken = default) => Task.FromResult(store.ObjectLock);
 }
 
 /// <summary>Everything a backup needs, wired to a simulated mailbox, an in-memory store and the Temporal dev server.</summary>

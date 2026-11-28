@@ -117,7 +117,53 @@ public sealed class GcActivities(NpgsqlDataSource dataSource, GarbageCollector c
             logger.LogWarning("Garbage collection of tenant {TenantId} refused: {Reason}", tenant.TenantId, dry.Reason);
             return dry;
         }
-        if (dry.PacksDeleted == 0 && dry.SnapshotsExpired == 0 && dry.ManifestsDeleted == 0) return dry;
+        if (dry.PacksDeleted == 0 && dry.SnapshotsExpired == 0 && dry.ManifestsDeleted == 0 && dry.ObjectsDeleted == 0) return dry;
         return await collector.RunAsync(tenant.OrganizationId, tenant.TenantId, dryRun: false, ct);
+    }
+
+    /// <summary>Protected objects of the tenant whose backup data is due to be deleted and is not deleted yet.</summary>
+    [Activity("GcPendingDeletions")]
+    public async Task<int> PendingDeletionsAsync(TenantTarget tenant)
+    {
+        ArgumentNullException.ThrowIfNull(tenant);
+        await using var session = await OrganizationSession.BeginAsync(dataSource, tenant.OrganizationId);
+        return await session.Connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            """
+            SELECT count(*) FROM vaulty.protected_objects
+             WHERE tenant_id = @TenantId AND data_deletion_at <= now() AND data_deleted_at IS NULL AND state <> 'active' AND NOT legal_hold
+            """, new { tenant.TenantId }, session.Transaction));
+    }
+}
+
+/// <summary>
+/// Deletes requested backup data of one tenant now, instead of at the next daily garbage collection (gc queue, own
+/// identity). Garbage collection waits while a backup of the tenant runs: then this tries again every ten minutes, for at
+/// most a day; the daily run is the fallback.
+/// </summary>
+[Workflow]
+public sealed class BackupDataDeletionWorkflow
+{
+    public static string IdFor(Guid tenantId) => $"backup-data-deletion-{tenantId:N}";
+
+    [WorkflowRun]
+    public async Task<GcSummary> RunAsync(TenantTarget tenant)
+    {
+        int refused = 0, packs = 0;
+        long bytes = 0;
+        for (var attempt = 0; attempt < 144; attempt++)
+        {
+            var report = await Workflow.ExecuteActivityAsync((GcActivities a) => a.CollectAsync(tenant), ActivityPolicies.External(TimeSpan.FromHours(6)));
+            packs += report.PacksDeleted;
+            bytes += report.BytesDeleted;
+            if (report.State == "refused")
+            {
+                refused++;
+                await Workflow.DelayAsync(TimeSpan.FromMinutes(10));
+                continue;
+            }
+            // A deletion asked for while this run was planning is picked up by another pass.
+            if (await Workflow.ExecuteActivityAsync((GcActivities a) => a.PendingDeletionsAsync(tenant), ActivityPolicies.Database()) == 0) break;
+        }
+        return new GcSummary(1, refused, packs, bytes);
     }
 }
