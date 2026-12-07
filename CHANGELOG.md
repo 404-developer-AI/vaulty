@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- The version of Vaulty that runs on the server, at the bottom of the navigation, for signed-in users only.
 - Deletable storage as a choice next to immutable storage (Settings > Storage), for the whole organization and made when
   the buckets are created: the setup assistant then creates the backup bucket without Object Lock and without
   versioning, and the connection test checks that the bucket matches the choice. Immutable storage stays the default and

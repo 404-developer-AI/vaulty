@@ -94,6 +94,7 @@ h1:focus, h1:focus-visible { outline: none; }
 .mud-nav-link.active { background: var(--vy-primary-tint) !important; color: var(--vy-primary) !important; font-weight: 600; }
 .mud-nav-link.active .mud-nav-link-icon { color: var(--vy-primary) !important; }
 .vy-drawer-footer { margin-top: auto; padding: 12px 20px 16px; border-top: 1px solid var(--vy-border); font-size: 0.75rem; color: var(--vy-text-secondary); }
+.vy-version { margin-top: 4px; font-variant-numeric: tabular-nums; }
 
 .vy-topbar { position: sticky; top: 0; z-index: 10; height: var(--vy-topbar-height); display: flex; align-items: center; gap: 12px; padding: 0 32px; background: var(--vy-surface); border-bottom: 1px solid var(--vy-border); }
 .vy-topbar-search { flex: 1 1 auto; max-width: 560px; }
