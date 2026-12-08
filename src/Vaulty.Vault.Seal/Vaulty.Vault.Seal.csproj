@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The only program on a vault that holds CAP_LINUX_IMMUTABLE. The storage service runs it to set the immutable flag
+    on an object it has just written. It shares the key rules with the service and has no other dependency.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>vaulty-vault-seal</AssemblyName>
+    <RootNamespace>Vaulty.Vault.Seal</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../Vaulty.Vault/ObjectKeys.cs" Link="ObjectKeys.cs" />
+  </ItemGroup>
+
+</Project>

@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- `Vaulty.Vault`, the storage service for an own storage server (`vaulty-vault`), first part: objects are only ever
+  added (a write to an existing key is refused), read whole or by byte range, checked with `HEAD` and listed by prefix
+  with paging. A write lands in a temporary file that is flushed, renamed to its final name without overwriting and
+  followed by a flush of the directory, so an object exists completely or not at all; at start the service removes
+  what an interrupted write left and records and seals objects whose write was cut off after the rename. Its own
+  metadata database (SQLite) lives on a separate path, never in Vaulty's database.
+- Mutual TLS for the vault: TLS 1.3, a client certificate on every request, one certificate per role (worker, reader,
+  gc, admin, recover) and a fixed table of which role may do which operation. Unknown, revoked and expired
+  certificates are refused and logged. Clients are added and revoked on the vault's console (`vaulty-vault clients`).
+- `vaulty-vault-seal`, the only program on a vault with `CAP_LINUX_IMMUTABLE`: sets the immutable flag on each new
+  object, refuses symbolic links and paths outside the data root. Health check on 127.0.0.1 and a status endpoint.
+- Tests: crash injection at every step of a write, a vault process killed during writes, the permission table over
+  real TLS, and on Ubuntu in CI the immutable flag for real (the service user cannot change, move or delete a sealed
+  object).
+
+### Changed
+
+- The version is now 0.2.0 in development.
+
 ## [0.1.0] - 2026-12-08
 
 The first release: Exchange Online and OneDrive backup, browse, restore and export, verification, retention and

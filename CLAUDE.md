@@ -20,8 +20,8 @@ verified, and reported honestly. This file is the starting point for all develop
 
 ## Where the plan is
 
-The build plan is `vaulty-internal/MD-DOCS/07-roadmap.md`: decisions, working method, and the work packages of
-phase 0 and phase 1 with their acceptance criteria. Start a run by reading the plan in full, then build the work
+The build plan is `vaulty-internal/MD-DOCS/07-roadmap.md`: decisions, working method, and the work packages
+still to come with their acceptance criteria. Start a run by reading the plan in full, then build the work
 packages in order, reading the document sections each one references. `vaulty-internal/MD-DOCS/README.md` is the index of the design
 documents.
 
@@ -31,8 +31,7 @@ documents.
   and everything in this repository are in English. Read `vaulty-internal/MD-DOCS/branding-vaulty.md` before writing
   any user-visible text; its vocabulary is binding (organization, customer, tenant, protected object, snapshot,
   item, partial, verified, restore, export, retention, legal hold).
-- **One continuous run up to the alpha.** The developer asks for all work packages up to the release pipeline in one
-  go. Build each one completely (code, tests, documentation, `CHANGELOG.md`), run `dotnet build` and `dotnet test`,
+- **One work package after another.** The developer asks for the work packages of a version in one go. Build each one completely (code, tests, documentation, `CHANGELOG.md`), run `dotnet build` and `dotnet test`,
   execute its acceptance checks, report per criterion what is green and what is not, commit it (see Git) and continue
   with the next. Criteria marked "alfa" in the plan need the real object storage account or the real test tenant and
   are checked later on the test host; everything else is proven against the in-memory object store, WireMock and
@@ -103,9 +102,11 @@ src/
   Vaulty.Web/                  Blazor + MudBlazor
   Vaulty.Migrate/              database migrations (runs as a systemd oneshot)
   Vaulty.Recover/              stand-alone recovery CLI: restores a tenant from object storage without PostgreSQL
+  Vaulty.Vault/                storage service on an own storage server (`vaulty-vault`): add-only objects over mTLS
+  Vaulty.Vault.Seal/           helper that sets the immutable flag, the only program holding CAP_LINUX_IMMUTABLE
   Vaulty.Cli/                  installer, updater and host management (`vaulty`)
 tests/
-  Vaulty.Core.Tests/  Vaulty.Repository.Tests/  Vaulty.Graph.Tests/  Vaulty.Integration.Tests/
+  Vaulty.Core.Tests/  Vaulty.Repository.Tests/  Vaulty.Graph.Tests/  Vaulty.Integration.Tests/  Vaulty.Vault.Tests/
 tools/
   Vaulty.TestData/             seeder for edge cases in a test tenant
 deploy/
@@ -149,7 +150,7 @@ Organization (one MSP or IT team; never sees another organization)
 ## Versioning and changelog
 
 Semantic versioning `MAJOR.MINOR.PATCH`, tags `vX.Y.Z`, pre-release builds `vX.Y.Z-alpha.N` for tests on the test
-host. Phase 0 and phase 1 together are **0.1.0**; there are no tags before `v0.1.0-alpha.1`. `CHANGELOG.md` follows
+host. 0.1.0 is released; the next version is built as 0.2.0 (`VersionPrefix` in `Directory.Build.props`). `CHANGELOG.md` follows
 Keep a Changelog: `Unreleased` on top, then the two most recent released versions; older entries move to
 `CHANGELOG-ARCHIVE.md`. Every work package updates `Unreleased` in the same commit.
 

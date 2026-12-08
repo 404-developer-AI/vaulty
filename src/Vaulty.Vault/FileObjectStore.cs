@@ -1,0 +1,229 @@
+using System.Security.Cryptography;
+using Microsoft.Extensions.Logging;
+
+namespace Vaulty.Vault;
+
+/// <summary>Why a write was refused.</summary>
+public enum PutRefusal
+{
+    None,
+    InvalidKey,
+    AlreadyExists,
+    TooLarge,
+    HashMismatch,
+}
+
+public sealed record PutResult(PutRefusal Refusal, VaultObject? Object)
+{
+    public bool Succeeded => Refusal == PutRefusal.None;
+}
+
+/// <summary>The points of a write where a crash is simulated in tests.</summary>
+internal enum PutStage
+{
+    TempWritten,
+    TempFlushed,
+    Renamed,
+    DirectoryFlushed,
+    Recorded,
+    Sealed,
+}
+
+/// <summary>Thrown by the test hook to stop a write as a crash would: nothing after it runs, no clean-up.</summary>
+internal sealed class SimulatedCrashException(PutStage stage) : Exception($"Simulated crash after {stage}.")
+{
+    public PutStage Stage { get; } = stage;
+}
+
+/// <summary>
+/// Objects as files under the data root. A write goes to a temporary file in the same file system, is flushed, renamed
+/// to its final name without overwriting and the directory is flushed: the object exists only from the rename on, and
+/// then completely. Only after that is it recorded and sealed. After a crash <see cref="RecoverAsync"/> removes
+/// temporary files and records and seals objects whose write was interrupted after the rename.
+/// </summary>
+public sealed class FileObjectStore
+{
+    private readonly VaultOptions _options;
+    private readonly MetadataStore _metadata;
+    private readonly IObjectSealer _sealer;
+    private readonly TimeProvider _clock;
+    private readonly ILogger _logger;
+
+    internal Func<PutStage, ValueTask>? CrashHook { get; set; }
+
+    public FileObjectStore(VaultOptions options, MetadataStore metadata, IObjectSealer sealer, TimeProvider clock, ILogger<FileObjectStore> logger)
+    {
+        _options = options;
+        _metadata = metadata;
+        _sealer = sealer;
+        _clock = clock;
+        _logger = logger;
+        Directory.CreateDirectory(options.DataRoot);
+        Directory.CreateDirectory(options.TempDirectory);
+    }
+
+    private async ValueTask Reached(PutStage stage)
+    {
+        if (CrashHook is { } hook) await hook(stage).ConfigureAwait(false);
+    }
+
+    public async Task<PutResult> PutAsync(string key, Stream content, byte[]? expectedSha256, CancellationToken cancellationToken)
+    {
+        if (!ObjectKeys.IsValid(key)) return new PutResult(PutRefusal.InvalidKey, null);
+        var path = ObjectKeys.PathOf(_options.DataRoot, key);
+        if (File.Exists(path)) return new PutResult(PutRefusal.AlreadyExists, null);
+
+        var temp = Path.Combine(_options.TempDirectory, $"{Guid.NewGuid():N}.part");
+        var crashed = false;
+        try
+        {
+            byte[] sha;
+            long size;
+            await using (var file = new FileStream(temp, PrivateFile.CreateOptions(FileOptions.Asynchronous)))
+            {
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var buffer = new byte[81920];
+                size = 0;
+                int read;
+                while ((read = await content.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    size += read;
+                    if (size > _options.MaxObjectBytes) return new PutResult(PutRefusal.TooLarge, null);
+                    hash.AppendData(buffer, 0, read);
+                    await file.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                }
+                sha = hash.GetHashAndReset();
+                await Reached(PutStage.TempWritten).ConfigureAwait(false);
+                file.Flush(flushToDisk: true);
+            }
+            await Reached(PutStage.TempFlushed).ConfigureAwait(false);
+            if (expectedSha256 is not null && !CryptographicOperations.FixedTimeEquals(expectedSha256, sha))
+            {
+                return new PutResult(PutRefusal.HashMismatch, null);
+            }
+
+            var directory = Path.GetDirectoryName(path)!;
+            Directory.CreateDirectory(directory);
+            try
+            {
+                // Without overwrite: when two writes race, exactly one wins and the other is told the key exists.
+                File.Move(temp, path, overwrite: false);
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                return new PutResult(PutRefusal.AlreadyExists, null);
+            }
+            await Reached(PutStage.Renamed).ConfigureAwait(false);
+            Durability.FlushDirectory(directory);
+            await Reached(PutStage.DirectoryFlushed).ConfigureAwait(false);
+
+            var stored = new VaultObject(key, size, sha, _clock.GetUtcNow(), Sealed: false);
+            _metadata.AddObject(stored);
+            await Reached(PutStage.Recorded).ConfigureAwait(false);
+            stored = await SealAsync(stored, cancellationToken).ConfigureAwait(false);
+            await Reached(PutStage.Sealed).ConfigureAwait(false);
+            return new PutResult(PutRefusal.None, stored);
+        }
+        catch (SimulatedCrashException)
+        {
+            crashed = true;
+            throw;
+        }
+        finally
+        {
+            // A real crash leaves the temporary file behind; RecoverAsync removes it at the next start.
+            if (!crashed && File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    private async Task<VaultObject> SealAsync(VaultObject stored, CancellationToken cancellationToken)
+    {
+        if (!_sealer.Enabled) return stored;
+        try
+        {
+            await _sealer.SealAsync(stored.Key, cancellationToken).ConfigureAwait(false);
+            _metadata.MarkSealed(stored.Key);
+            return stored with { Sealed = true };
+        }
+        catch (IOException ex)
+        {
+            // The object is stored and complete; it is sealed again at the next start and counted as unsealed until then.
+            _logger.LogError(ex, "Object {Key} is stored but could not be sealed", stored.Key);
+            return stored;
+        }
+    }
+
+    public VaultObject? Head(string key) => ObjectKeys.IsValid(key) ? _metadata.FindObject(key) : null;
+
+    /// <summary>Opens a stored object for reading, or null when it does not exist.</summary>
+    public FileStream? Open(string key)
+    {
+        if (!ObjectKeys.IsValid(key) || _metadata.FindObject(key) is null) return null;
+        var path = ObjectKeys.PathOf(_options.DataRoot, key);
+        try
+        {
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous);
+        }
+        catch (FileNotFoundException)
+        {
+            _logger.LogCritical("Object {Key} is recorded but its file is missing", key);
+            return null;
+        }
+    }
+
+    public IReadOnlyList<VaultObject> List(string prefix, string? after, int limit) => _metadata.ListObjects(prefix, after, limit);
+
+    /// <summary>
+    /// Run at start: removes temporary files of interrupted writes, records objects whose write was interrupted after the
+    /// rename (their file is complete), and seals what is recorded but not sealed.
+    /// </summary>
+    public async Task<RecoveryReport> RecoverAsync(CancellationToken cancellationToken)
+    {
+        var removed = 0;
+        foreach (var temp in Directory.EnumerateFiles(_options.TempDirectory))
+        {
+            File.Delete(temp);
+            removed++;
+        }
+
+        var recorded = 0;
+        foreach (var path in Directory.EnumerateFiles(_options.DataRoot, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(_options.DataRoot, path).Replace(Path.DirectorySeparatorChar, '/');
+            if (relative.StartsWith(".incoming/", StringComparison.Ordinal)) continue;
+            if (!ObjectKeys.IsValid(relative))
+            {
+                _logger.LogWarning("File {Path} in the data root is not a valid object key and is ignored", relative);
+                continue;
+            }
+            if (_metadata.FindObject(relative) is not null) continue;
+            byte[] sha;
+            long size;
+            await using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous))
+            {
+                size = file.Length;
+                sha = await SHA256.HashDataAsync(file, cancellationToken).ConfigureAwait(false);
+            }
+            _metadata.AddObject(new VaultObject(relative, size, sha, new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero), false));
+            recorded++;
+        }
+
+        var sealedNow = 0;
+        if (_sealer.Enabled)
+        {
+            foreach (var key in _metadata.UnsealedKeys())
+            {
+                var result = await SealAsync(_metadata.FindObject(key)!, cancellationToken).ConfigureAwait(false);
+                if (result.Sealed) sealedNow++;
+            }
+        }
+        if (removed + recorded + sealedNow > 0)
+        {
+            _logger.LogWarning("Recovery after an interrupted run: {Removed} temporary files removed, {Recorded} objects recorded, {Sealed} sealed",
+                removed, recorded, sealedNow);
+        }
+        return new RecoveryReport(removed, recorded, sealedNow);
+    }
+}
+
+public sealed record RecoveryReport(int TemporaryFilesRemoved, int ObjectsRecorded, int ObjectsSealed);

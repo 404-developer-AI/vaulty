@@ -1,0 +1,40 @@
+namespace Vaulty.Vault;
+
+/// <summary>Configuration of a vault (section <c>Vault</c>). No secrets: the TLS key is a file only the service reads.</summary>
+public sealed class VaultOptions
+{
+    public const string Section = "Vault";
+
+    /// <summary>Where objects are stored (on a vault: the ZFS dataset for objects).</summary>
+    public string DataRoot { get; set; } = "/srv/vaulty-vault/objects";
+
+    /// <summary>The metadata database and the server certificate (on a vault: the SSD of the system disk).</summary>
+    public string StateDirectory { get; set; } = "/var/lib/vaulty-vault";
+
+    /// <summary>HTTPS port for Vaulty, with a client certificate required.</summary>
+    public int Port { get; set; } = 8475;
+
+    /// <summary>Address the HTTPS port listens on (the address on the storage network).</summary>
+    public string ListenAddress { get; set; } = "0.0.0.0";
+
+    /// <summary>Plain HTTP health check, on 127.0.0.1 only. 0 turns it off.</summary>
+    public int HealthPort { get; set; } = 8476;
+
+    /// <summary>Largest object accepted.</summary>
+    public long MaxObjectBytes { get; set; } = 256L * 1024 * 1024;
+
+    /// <summary>
+    /// The seal helper that sets the immutable flag. Empty turns sealing off, which is only for development on Windows
+    /// and for tests: on a vault <c>vaulty doctor</c> refuses an empty value.
+    /// </summary>
+    public string SealHelper { get; set; } = "";
+
+    /// <summary>Host name in the generated server certificate.</summary>
+    public string ServerName { get; set; } = Environment.MachineName;
+
+    internal string TempDirectory => Path.Combine(DataRoot, ".incoming");
+
+    internal string MetadataPath => Path.Combine(StateDirectory, "vault.db");
+
+    internal string ServerCertificatePath => Path.Combine(StateDirectory, "server.pfx");
+}

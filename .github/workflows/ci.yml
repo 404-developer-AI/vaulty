@@ -70,6 +70,15 @@ jobs:
       - name: Build
         run: dotnet build Vaulty.slnx -c Release --no-restore
 
+      - name: Vault seal helper with CAP_LINUX_IMMUTABLE (for the immutable flag tests)
+        run: |
+          dotnet publish src/Vaulty.Vault.Seal -c Release -r linux-x64 --self-contained -p:PublishSingleFile=true \
+            -o "$RUNNER_TEMP/seal"
+          sudo chown root:root "$RUNNER_TEMP/seal/vaulty-vault-seal"
+          sudo setcap cap_linux_immutable+ep "$RUNNER_TEMP/seal/vaulty-vault-seal"
+          getcap "$RUNNER_TEMP/seal/vaulty-vault-seal"
+          echo "VAULTY_TEST_SEAL_HELPER=$RUNNER_TEMP/seal/vaulty-vault-seal" >> "$GITHUB_ENV"
+
       - name: Test
         run: dotnet test Vaulty.slnx -c Release --no-build --logger "console;verbosity=normal"
 
