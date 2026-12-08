@@ -5,6 +5,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-08
+
+The first release: Exchange Online and OneDrive backup, browse, restore and export, verification, retention and
+garbage collection, dashboard and alerts, the recovery CLI, the installer and the release pipeline.
+
 ### Added
 
 - The version of Vaulty that runs on the server, at the bottom of the navigation, for signed-in users only.
