@@ -39,7 +39,7 @@ public static class TestCertificates
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest($"CN={name}", key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid("1.3.6.1.5.5.7.3.2")], false));
-        using var created = request.CreateSelfSigned(notBefore ?? DateTimeOffset.UtcNow.AddMinutes(-5), notAfter ?? DateTimeOffset.UtcNow.AddDays(1));
+        using var created = request.CreateSelfSigned(notBefore ?? DateTimeOffset.UtcNow.AddMinutes(-5), notAfter ?? DateTimeOffset.UtcNow.AddYears(5));
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pkcs12), null);
     }
 
@@ -114,13 +114,13 @@ public sealed class RunningVault : IAsyncDisposable
         HealthPort = options.HealthPort;
     }
 
-    public static async Task<RunningVault> StartAsync(IObjectSealer? sealer = null)
+    public static async Task<RunningVault> StartAsync(IObjectSealer? sealer = null, TimeProvider? clock = null)
     {
         var dirs = new TempVaultDirs();
         var options = dirs.Options(TestCertificates.FreePort(), TestCertificates.FreePort());
         var server = Vault.ServerCertificate.LoadOrCreate(options.ServerCertificatePath, options.ServerName, TimeProvider.System);
         var logs = new CollectingLoggerProvider();
-        var app = VaultServer.Build(options, server, sealer ?? new NoSealer(), TimeProvider.System,
+        var app = VaultServer.Build(options, server, sealer ?? new NoSealer(), clock ?? TimeProvider.System,
             builder => builder.Logging.AddProvider(logs));
         await app.StartAsync();
         return new RunningVault(dirs, options, server, app, logs);

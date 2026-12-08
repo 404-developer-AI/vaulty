@@ -203,5 +203,7 @@ public sealed class FileObjectStoreTests : IDisposable
             Calls.Add(key);
             return Fail ? throw new IOException("simulated") : Task.CompletedTask;
         }
+
+        public Task UnsealAsync(string key, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 }

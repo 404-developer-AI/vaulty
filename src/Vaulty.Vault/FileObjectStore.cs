@@ -153,6 +153,32 @@ public sealed class FileObjectStore
         }
     }
 
+    /// <summary>
+    /// Deletes an object when the lock rules allow it now. The decision and marking happen in one transaction; then the
+    /// flag is cleared, the file removed and the directory flushed. A crash in between is finished by <see cref="RecoverAsync"/>.
+    /// </summary>
+    public async Task<DeleteDecision> DeleteAsync(string key, CancellationToken cancellationToken)
+    {
+        if (!ObjectKeys.IsValid(key)) return new DeleteDecision(DeleteOutcome.NotFound, null);
+        var decision = _metadata.BeginDelete(key, _clock.GetUtcNow(), LockRules.UnclaimedGrace);
+        if (decision.Outcome != DeleteOutcome.Deletable) return decision;
+        await RemoveFileAsync(key, cancellationToken).ConfigureAwait(false);
+        return decision;
+    }
+
+    private async Task RemoveFileAsync(string key, CancellationToken cancellationToken)
+    {
+        var path = ObjectKeys.PathOf(_options.DataRoot, key);
+        if (File.Exists(path))
+        {
+            await _sealer.UnsealAsync(key, cancellationToken).ConfigureAwait(false);
+            File.Delete(path);
+            Durability.FlushDirectory(Path.GetDirectoryName(path)!);
+        }
+        _metadata.FinishDelete(key);
+        _logger.LogInformation("Deleted object {Key}", key);
+    }
+
     public VaultObject? Head(string key) => ObjectKeys.IsValid(key) ? _metadata.FindObject(key) : null;
 
     /// <summary>Opens a stored object for reading, or null when it does not exist.</summary>
@@ -179,6 +205,12 @@ public sealed class FileObjectStore
     /// </summary>
     public async Task<RecoveryReport> RecoverAsync(CancellationToken cancellationToken)
     {
+        // Deletions the vault decided but did not finish: finish them before anything is re-recorded.
+        foreach (var key in _metadata.DeletingKeys())
+        {
+            await RemoveFileAsync(key, cancellationToken).ConfigureAwait(false);
+        }
+
         var removed = 0;
         foreach (var temp in Directory.EnumerateFiles(_options.TempDirectory))
         {

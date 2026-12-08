@@ -7,7 +7,9 @@ namespace Vaulty.Vault.Tests;
 
 public sealed class VaultServerTests
 {
-    private const string Key = "tenants/11111111-2222-3333-4444-555555555555/indexes/abc.idx";
+    private const string TenantId = "11111111-2222-3333-4444-555555555555";
+    private const string Key = $"tenants/{TenantId}/indexes/abc.idx";
+    private static readonly string ObjectPath = $"v1/tenants/{TenantId}/protected-objects/{Guid.NewGuid():D}";
 
     /// <summary>The roles and what each may do, written out independently of the table in the service.</summary>
     public static readonly Dictionary<VaultRole, VaultOperation[]> Expected = new()
@@ -42,6 +44,17 @@ public sealed class VaultServerTests
         VaultOperation.Head => new HttpRequestMessage(HttpMethod.Head, $"v1/objects/{Key}"),
         VaultOperation.List => new HttpRequestMessage(HttpMethod.Get, "v1/list?prefix=tenants/"),
         VaultOperation.Status => new HttpRequestMessage(HttpMethod.Get, "v1/status"),
+        VaultOperation.CommitSnapshot => new HttpRequestMessage(HttpMethod.Post, $"{ObjectPath}/snapshots")
+        {
+            Content = JsonContent.Create(new CommitSnapshotRequest(Guid.NewGuid(), DateTimeOffset.UtcNow.AddDays(1), [Key])),
+        },
+        VaultOperation.Touch => new HttpRequestMessage(HttpMethod.Post, $"{ObjectPath}/touch")
+        {
+            Content = JsonContent.Create(new TouchRequest(DateTimeOffset.UtcNow.AddDays(1), [Key])),
+        },
+        VaultOperation.Extend => new HttpRequestMessage(HttpMethod.Post, $"{ObjectPath}/extend") { Content = JsonContent.Create(new ExtendRequest(60)) },
+        // Locked (claimed above), so an allowed delete answers 409 and the object stays for the next role.
+        VaultOperation.Delete => new HttpRequestMessage(HttpMethod.Delete, $"v1/objects/{Key}"),
         _ => throw new ArgumentOutOfRangeException(nameof(operation)),
     };
 
@@ -54,7 +67,13 @@ public sealed class VaultServerTests
             Assert.Equal(HttpStatusCode.Created, (await worker.PutAsync($"v1/objects/{Key}", new ByteArrayContent([9, 9, 9]))).StatusCode);
         }
 
-        VaultOperation[] endpoints = [VaultOperation.Put, VaultOperation.Get, VaultOperation.Head, VaultOperation.List, VaultOperation.Status];
+        using (var worker = vault.Client(vault.AddClient(VaultRole.Worker)))
+        {
+            Assert.Equal(HttpStatusCode.OK, (await worker.SendAsync(Request(VaultOperation.CommitSnapshot))).StatusCode);
+        }
+
+        // Release and cancel-release get their endpoints with the waiting period; every other operation is tested here.
+        var endpoints = Enum.GetValues<VaultOperation>().Except([VaultOperation.RequestRelease, VaultOperation.CancelRelease]).ToList();
         foreach (var role in Enum.GetValues<VaultRole>())
         {
             using var client = vault.Client(vault.AddClient(role));
@@ -62,10 +81,60 @@ public sealed class VaultServerTests
             {
                 using var response = await client.SendAsync(Request(operation));
                 var allowed = Expected[role].Contains(operation);
-                Assert.True(allowed ? response.IsSuccessStatusCode : response.StatusCode == HttpStatusCode.Forbidden,
-                    $"{role} {operation}: {(int)response.StatusCode}");
+                var ok = operation == VaultOperation.Delete ? response.StatusCode == HttpStatusCode.Conflict : response.IsSuccessStatusCode;
+                Assert.True(allowed ? ok : response.StatusCode == HttpStatusCode.Forbidden, $"{role} {operation}: {(int)response.StatusCode}");
             }
         }
+    }
+
+    [Fact]
+    public async Task Garbage_collection_deletes_only_what_the_claims_release()
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+        await using var vault = await RunningVault.StartAsync(clock: clock);
+        using var worker = vault.Client(vault.AddClient(VaultRole.Worker));
+        using var gc = vault.Client(vault.AddClient(VaultRole.Gc));
+        var shortKey = $"tenants/{TenantId}/packs/aa/short.pack";
+        var longKey = $"tenants/{TenantId}/packs/aa/long.pack";
+        await worker.PutAsync($"v1/objects/{shortKey}", new ByteArrayContent([1]));
+        await worker.PutAsync($"v1/objects/{longKey}", new ByteArrayContent([2]));
+        var commit = await worker.PostAsJsonAsync($"{ObjectPath}/snapshots",
+            new CommitSnapshotRequest(Guid.NewGuid(), clock.GetUtcNow().AddDays(30), [shortKey, longKey]));
+        Assert.Equal(HttpStatusCode.OK, commit.StatusCode);
+        var touch = await worker.PostAsJsonAsync($"v1/tenants/{TenantId}/protected-objects/{Guid.NewGuid():D}/touch",
+            new TouchRequest(clock.GetUtcNow().AddDays(90), [longKey]));
+        Assert.Equal(HttpStatusCode.OK, touch.StatusCode);
+
+        var head = await worker.SendAsync(new HttpRequestMessage(HttpMethod.Head, $"v1/objects/{longKey}"));
+        Assert.Equal(clock.GetUtcNow().AddDays(90), DateTimeOffset.Parse(head.Headers.GetValues(VaultServer.LockedUntilHeader).Single(), System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal(HttpStatusCode.Conflict, (await gc.DeleteAsync($"v1/objects/{shortKey}")).StatusCode);
+
+        clock.Advance(TimeSpan.FromDays(31));
+        var deletable = (await gc.GetFromJsonAsync<DeletableDto>($"v1/deletable?prefix=tenants/{TenantId}/"))!;
+        Assert.Equal([shortKey], deletable.Keys);
+        Assert.Equal(HttpStatusCode.NoContent, (await gc.DeleteAsync($"v1/objects/{shortKey}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await gc.DeleteAsync($"v1/objects/{longKey}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await worker.GetAsync($"v1/objects/{shortKey}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await gc.DeleteAsync($"v1/objects/{shortKey}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Claims_over_http_refuse_shortening_other_tenants_and_missing_keys()
+    {
+        await using var vault = await RunningVault.StartAsync();
+        using var worker = vault.Client(vault.AddClient(VaultRole.Worker));
+        await worker.PutAsync($"v1/objects/{Key}", new ByteArrayContent([1]));
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await worker.PostAsJsonAsync($"{ObjectPath}/extend", new ExtendRequest(-86400))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await worker.PostAsJsonAsync($"{ObjectPath}/extend", new ExtendRequest(0))).StatusCode);
+        var otherTenant = await worker.PostAsJsonAsync($"v1/tenants/{Guid.NewGuid():D}/protected-objects/{Guid.NewGuid():D}/touch",
+            new TouchRequest(DateTimeOffset.UtcNow.AddDays(1), [Key]));
+        Assert.Equal(HttpStatusCode.BadRequest, otherTenant.StatusCode);
+        var missingKey = $"tenants/{TenantId}/packs/00/missing.pack";
+        var missing = await worker.PostAsJsonAsync($"{ObjectPath}/touch", new TouchRequest(DateTimeOffset.UtcNow.AddDays(1), [Key, missingKey]));
+        Assert.Equal(HttpStatusCode.Conflict, missing.StatusCode);
+        Assert.Equal([missingKey], (await missing.Content.ReadFromJsonAsync<ClaimResponse>())!.Missing);
+        Assert.False((await worker.SendAsync(new HttpRequestMessage(HttpMethod.Head, $"v1/objects/{Key}"))).Headers.Contains(VaultServer.LockedUntilHeader));
     }
 
     [Fact]

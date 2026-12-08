@@ -61,14 +61,39 @@ public sealed class ImmutableFlagTests : IDisposable
         Directory.CreateDirectory(Path.Combine(options.DataRoot, "tenants"));
         File.CreateSymbolicLink(Path.Combine(options.DataRoot, "tenants", "link"), outside);
 
-        foreach (var key in new[] { "tenants/link", "../outside.txt" })
+        foreach (var command in new[] { "seal", "unseal" })
         {
-            using var process = Process.Start(new ProcessStartInfo(Helper!, ["seal", options.DataRoot, key]) { UseShellExecute = false, RedirectStandardError = true })!;
-            await process.WaitForExitAsync();
-            Assert.NotEqual(0, process.ExitCode);
+            foreach (var key in new[] { "tenants/link", "../outside.txt" })
+            {
+                using var process = Process.Start(new ProcessStartInfo(Helper!, [command, options.DataRoot, key]) { UseShellExecute = false, RedirectStandardError = true })!;
+                await process.WaitForExitAsync();
+                Assert.NotEqual(0, process.ExitCode);
+            }
         }
         Assert.DoesNotContain("i", Lsattr(outside).Split(' ')[0]);
         File.Delete(outside);
+    }
+
+    [SealFact]
+    public async Task A_sealed_object_is_unsealed_and_deleted_only_when_its_claims_have_ended()
+    {
+        var options = _dirs.Options();
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var metadata = new MetadataStore(options.MetadataPath);
+        var store = new FileObjectStore(options, metadata, new HelperSealer(Helper!, options.DataRoot), clock, NullLogger<FileObjectStore>.Instance);
+        var tenant = Guid.NewGuid();
+        var key = $"{ObjectKeys.TenantPrefix(tenant)}packs/ab/ab02.pack";
+        var path = ObjectKeys.PathOf(options.DataRoot, key);
+        Assert.True((await store.PutAsync(key, new MemoryStream([5, 6, 7]), null, CancellationToken.None)).Object!.Sealed);
+        _sealed.Add(path);
+        new LockService(metadata, clock).Claim(tenant, Guid.NewGuid(), Guid.NewGuid(), clock.GetUtcNow().AddDays(7), [key]);
+
+        Assert.Equal(DeleteOutcome.Locked, (await store.DeleteAsync(key, CancellationToken.None)).Outcome);
+        Assert.Contains("i", Lsattr(path));
+
+        clock.Advance(TimeSpan.FromDays(8));
+        Assert.Equal(DeleteOutcome.Deletable, (await store.DeleteAsync(key, CancellationToken.None)).Outcome);
+        Assert.False(File.Exists(path));
     }
 
     [Fact]

@@ -21,6 +21,17 @@ All notable changes to this project are documented in this file. The format foll
 - Tests: crash injection at every step of a write, a vault process killed during writes, the permission table over
   real TLS, and on Ubuntu in CI the immutable flag for real (the service user cannot change, move or delete a sealed
   object).
+- The lock model of the vault. A backup commits each snapshot with its end date (the snapshot date plus the retention)
+  and the stored objects it uses; uses can also be reported in bundles of up to 100,000 objects per call. The vault
+  keeps per stored object which protected objects claim it and until when: it stays locked while one claim has not
+  ended, so with different retentions in one tenant the longest wins. End dates only ever move later: a longer
+  retention moves every end date of a protected object at once, and a request to move one earlier is refused.
+- Deleting on the vault, for the garbage collection role only and only what the rules allow: every claim has ended, or
+  nothing ever claimed the object, it is backup content (packs, indexes, manifests) and it is older than a grace period
+  of 30 days. Data keys and snapshot records nobody claims are never deleted this way. The decision and the claims are
+  one transaction, so a new claim can never race a deletion; the seal helper clears the immutable flag only for an
+  object the vault decided to delete, and an interrupted deletion is finished at the next start. A list of what may be
+  deleted now helps garbage collection find it.
 
 ### Changed
 

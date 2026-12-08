@@ -9,6 +9,9 @@ public interface IObjectSealer
     bool Enabled { get; }
 
     Task SealAsync(string key, CancellationToken cancellationToken);
+
+    /// <summary>Clears the flag of an object the vault has decided to delete; nothing else ever calls it.</summary>
+    Task UnsealAsync(string key, CancellationToken cancellationToken);
 }
 
 /// <summary>No sealing: for development on Windows and for tests. A vault never runs with it (<c>vaulty doctor</c>).</summary>
@@ -17,10 +20,12 @@ public sealed class NoSealer : IObjectSealer
     public bool Enabled => false;
 
     public Task SealAsync(string key, CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public Task UnsealAsync(string key, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 /// <summary>
-/// Runs the seal helper, the only program on the vault with CAP_LINUX_IMMUTABLE. The service itself never holds that
+/// Runs the seal helper (seal after a write, unseal before a delete the vault decided), the only program on the vault with CAP_LINUX_IMMUTABLE. The service itself never holds that
 /// capability, so a compromised service cannot clear the flag of an object.
 /// </summary>
 public sealed class HelperSealer(string helperPath, string dataRoot) : IObjectSealer
@@ -29,10 +34,14 @@ public sealed class HelperSealer(string helperPath, string dataRoot) : IObjectSe
 
     public bool Enabled => true;
 
-    public async Task SealAsync(string key, CancellationToken cancellationToken)
+    public Task SealAsync(string key, CancellationToken cancellationToken) => RunAsync("seal", key, cancellationToken);
+
+    public Task UnsealAsync(string key, CancellationToken cancellationToken) => RunAsync("unseal", key, cancellationToken);
+
+    private async Task RunAsync(string command, string key, CancellationToken cancellationToken)
     {
         var start = new ProcessStartInfo(helperPath) { RedirectStandardError = true, UseShellExecute = false };
-        start.ArgumentList.Add("seal");
+        start.ArgumentList.Add(command);
         start.ArgumentList.Add(dataRoot);
         start.ArgumentList.Add(key);
         using var process = Process.Start(start) ?? throw new IOException("The seal helper did not start.");
@@ -46,11 +55,11 @@ public sealed class HelperSealer(string helperPath, string dataRoot) : IObjectSe
         catch (OperationCanceledException)
         {
             process.Kill();
-            throw new IOException($"The seal helper did not finish for '{key}'.");
+            throw new IOException($"The seal helper did not finish {command} for '{key}'.");
         }
         if (process.ExitCode != 0)
         {
-            throw new IOException($"The seal helper failed for '{key}' (exit {process.ExitCode}): {(await error.ConfigureAwait(false)).Trim()}");
+            throw new IOException($"The seal helper failed to {command} '{key}' (exit {process.ExitCode}): {(await error.ConfigureAwait(false)).Trim()}");
         }
     }
 }

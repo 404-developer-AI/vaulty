@@ -4,7 +4,8 @@ using Microsoft.Data.Sqlite;
 namespace Vaulty.Vault;
 
 /// <summary>What the vault knows about one stored object.</summary>
-public sealed record VaultObject(string Key, long Size, byte[] Sha256, DateTimeOffset CreatedAt, bool Sealed);
+/// <param name="LockedUntil">The latest end date of the claims on the object; null when nothing claims it.</param>
+public sealed record VaultObject(string Key, long Size, byte[] Sha256, DateTimeOffset CreatedAt, bool Sealed, DateTimeOffset? LockedUntil = null);
 
 /// <summary>A client certificate the vault trusts, by the SHA-256 of the certificate.</summary>
 public sealed record VaultClient(string Thumbprint, VaultRole Role, string Name, DateTimeOffset AddedAt, DateTimeOffset? RevokedAt);
@@ -14,7 +15,7 @@ public sealed record VaultClient(string Thumbprint, VaultRole Role, string Name,
 /// cannot change it. The object files are the truth about what exists; this database describes them and is rebuilt from
 /// the files after a crash (<see cref="FileObjectStore.RecoverAsync"/>).
 /// </summary>
-public sealed class MetadataStore
+public sealed partial class MetadataStore
 {
     private readonly string _connectionString;
 
@@ -23,23 +24,61 @@ public sealed class MetadataStore
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         _connectionString = new SqliteConnectionStringBuilder { DataSource = path, Pooling = true }.ToString();
         using var connection = Open();
-        Execute(connection, """
-            PRAGMA journal_mode = WAL;
-            CREATE TABLE IF NOT EXISTS objects (
-                key        TEXT PRIMARY KEY NOT NULL,
-                size       INTEGER NOT NULL,
-                sha256     BLOB NOT NULL,
-                created_at TEXT NOT NULL,
-                sealed     INTEGER NOT NULL DEFAULT 0
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS clients (
-                thumbprint TEXT PRIMARY KEY NOT NULL,
-                role       TEXT NOT NULL,
-                name       TEXT NOT NULL,
-                added_at   TEXT NOT NULL,
-                revoked_at TEXT NULL
-            ) WITHOUT ROWID;
-            """);
+        Execute(connection, "PRAGMA journal_mode = WAL;");
+        var version = Scalar(connection, "PRAGMA user_version");
+        if (version > SchemaVersion)
+        {
+            throw new InvalidOperationException($"The metadata database has schema version {version}; this vault knows up to {SchemaVersion}.");
+        }
+        if (version == 0)
+        {
+            Execute(connection, $"""
+                BEGIN;
+                CREATE TABLE objects (
+                    key        TEXT PRIMARY KEY NOT NULL,
+                    size       INTEGER NOT NULL,
+                    sha256     BLOB NOT NULL,
+                    created_ms INTEGER NOT NULL,
+                    sealed     INTEGER NOT NULL DEFAULT 0,
+                    content    INTEGER NOT NULL DEFAULT 0,
+                    deleting   INTEGER NOT NULL DEFAULT 0
+                ) WITHOUT ROWID;
+                CREATE TABLE clients (
+                    thumbprint TEXT PRIMARY KEY NOT NULL,
+                    role       TEXT NOT NULL,
+                    name       TEXT NOT NULL,
+                    added_at   TEXT NOT NULL,
+                    revoked_at TEXT NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE claims (
+                    key              TEXT NOT NULL,
+                    protected_object TEXT NOT NULL,
+                    tenant           TEXT NOT NULL,
+                    retain_until_ms  INTEGER NOT NULL,
+                    PRIMARY KEY (key, protected_object)
+                ) WITHOUT ROWID;
+                CREATE INDEX claims_by_object ON claims (protected_object);
+                CREATE TABLE snapshots (
+                    snapshot         TEXT PRIMARY KEY NOT NULL,
+                    tenant           TEXT NOT NULL,
+                    protected_object TEXT NOT NULL,
+                    retain_until_ms  INTEGER NOT NULL,
+                    committed_ms     INTEGER NOT NULL
+                ) WITHOUT ROWID;
+                CREATE INDEX snapshots_by_object ON snapshots (protected_object);
+                PRAGMA user_version = {SchemaVersion};
+                COMMIT;
+                """);
+        }
+    }
+
+    public const int SchemaVersion = 1;
+
+    private static long Scalar(SqliteConnection connection, string sql)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        return Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
     private SqliteConnection Open()
@@ -71,14 +110,15 @@ public sealed class MetadataStore
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            INSERT INTO objects (key, size, sha256, created_at, sealed) VALUES ($key, $size, $sha, $created, $sealed)
+            INSERT INTO objects (key, size, sha256, created_ms, sealed, content) VALUES ($key, $size, $sha, $created, $sealed, $content)
             ON CONFLICT (key) DO NOTHING
             """;
         command.Parameters.AddWithValue("$key", value.Key);
         command.Parameters.AddWithValue("$size", value.Size);
         command.Parameters.AddWithValue("$sha", value.Sha256);
-        command.Parameters.AddWithValue("$created", Time(value.CreatedAt));
+        command.Parameters.AddWithValue("$created", value.CreatedAt.ToUnixTimeMilliseconds());
         command.Parameters.AddWithValue("$sealed", value.Sealed ? 1 : 0);
+        command.Parameters.AddWithValue("$content", ObjectKeys.IsContent(value.Key) ? 1 : 0);
         command.ExecuteNonQuery();
     }
 
@@ -95,7 +135,7 @@ public sealed class MetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT key, size, sha256, created_at, sealed FROM objects WHERE key = $key";
+        command.CommandText = $"SELECT {ObjectColumns} FROM objects o WHERE o.key = $key AND o.deleting = 0";
         command.Parameters.AddWithValue("$key", key);
         using var reader = command.ExecuteReader();
         return reader.Read() ? ReadObject(reader) : null;
@@ -106,10 +146,11 @@ public sealed class MetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT key, size, sha256, created_at, sealed FROM objects
-            WHERE key >= $prefix AND substr(key, 1, length($prefix)) = $prefix AND ($after IS NULL OR key > $after)
-            ORDER BY key LIMIT $limit
+        command.CommandText = $"""
+            SELECT {ObjectColumns} FROM objects o
+            WHERE o.key >= $prefix AND substr(o.key, 1, length($prefix)) = $prefix AND ($after IS NULL OR o.key > $after)
+              AND o.deleting = 0
+            ORDER BY o.key LIMIT $limit
             """;
         command.Parameters.AddWithValue("$prefix", prefix);
         command.Parameters.AddWithValue("$after", (object?)after ?? DBNull.Value);
@@ -124,7 +165,7 @@ public sealed class MetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT key FROM objects WHERE sealed = 0 ORDER BY key";
+        command.CommandText = "SELECT key FROM objects WHERE sealed = 0 AND deleting = 0 ORDER BY key";
         using var reader = command.ExecuteReader();
         var result = new List<string>();
         while (reader.Read()) result.Add(reader.GetString(0));
@@ -135,14 +176,19 @@ public sealed class MetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT count(*), coalesce(sum(size), 0), coalesce(sum(1 - sealed), 0) FROM objects";
+        command.CommandText = "SELECT count(*), coalesce(sum(size), 0), coalesce(sum(1 - sealed), 0) FROM objects WHERE deleting = 0";
         using var reader = command.ExecuteReader();
         reader.Read();
         return (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2));
     }
 
+    /// <summary>The columns <see cref="ReadObject"/> reads; the lock is the latest end date of the object's claims.</summary>
+    private const string ObjectColumns =
+        "o.key, o.size, o.sha256, o.created_ms, o.sealed, (SELECT max(c.retain_until_ms) FROM claims c WHERE c.key = o.key)";
+
     private static VaultObject ReadObject(SqliteDataReader reader) =>
-        new(reader.GetString(0), reader.GetInt64(1), (byte[])reader[2], ParseTime(reader.GetString(3)), reader.GetInt64(4) == 1);
+        new(reader.GetString(0), reader.GetInt64(1), (byte[])reader[2], DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(3)),
+            reader.GetInt64(4) == 1, reader.IsDBNull(5) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(5)));
 
     // ---- clients
 

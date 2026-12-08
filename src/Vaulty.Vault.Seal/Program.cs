@@ -1,11 +1,11 @@
 using System.Runtime.InteropServices;
 using Vaulty.Vault;
 
-// vaulty-vault-seal seal <data root> <object key>
+// vaulty-vault-seal seal|unseal <data root> <object key>
 //
-// Sets the immutable flag (FS_IMMUTABLE_FL) on one stored object. This is the only program on a vault that holds
-// CAP_LINUX_IMMUTABLE (a file capability set by the installer); the storage service runs it after each write. It only
-// ever sets the flag. It refuses keys that are not valid object keys, paths that resolve outside the data root, symbolic
+// Sets or clears the immutable flag (FS_IMMUTABLE_FL) on one stored object. The storage service seals each object after
+// writing it and unseals only an object it has decided to delete under its lock rules. This is the only program on a vault that holds
+// CAP_LINUX_IMMUTABLE (a file capability set by the installer). It refuses keys that are not valid object keys, paths that resolve outside the data root, symbolic
 // links and anything that is not a regular file.
 
 if (!OperatingSystem.IsLinux())
@@ -13,9 +13,9 @@ if (!OperatingSystem.IsLinux())
     Console.Error.WriteLine("vaulty-vault-seal runs on Linux only.");
     return 2;
 }
-if (args.Length != 3 || args[0] != "seal")
+if (args.Length != 3 || args[0] is not ("seal" or "unseal"))
 {
-    Console.Error.WriteLine("Usage: vaulty-vault-seal seal <data root> <object key>");
+    Console.Error.WriteLine("Usage: vaulty-vault-seal seal|unseal <data root> <object key>");
     return 2;
 }
 if (!ObjectKeys.IsValid(args[2]))
@@ -36,7 +36,7 @@ if (!target.StartsWith(root.TrimEnd('/') + "/", StringComparison.Ordinal) || tar
     Console.Error.WriteLine("The object resolves outside the data root.");
     return 1;
 }
-return Native.SetImmutable(target);
+return Native.SetImmutable(target, args[0] == "seal");
 
 internal static partial class Native
 {
@@ -76,7 +76,7 @@ internal static partial class Native
         }
     }
 
-    public static int SetImmutable(string path)
+    public static int SetImmutable(string path, bool immutable)
     {
         if ((File.GetAttributes(path) & FileAttributes.Directory) != 0)
         {
@@ -97,10 +97,10 @@ internal static partial class Native
                 Console.Error.WriteLine($"Cannot read the flags (errno {Marshal.GetLastPInvokeError()}).");
                 return 1;
             }
-            flags |= FsImmutableFl;
+            flags = immutable ? flags | FsImmutableFl : flags & ~FsImmutableFl;
             if (Ioctl(fd, FsIocSetFlags, ref flags) != 0)
             {
-                Console.Error.WriteLine($"Cannot set the immutable flag (errno {Marshal.GetLastPInvokeError()}); does the helper hold CAP_LINUX_IMMUTABLE?");
+                Console.Error.WriteLine($"Cannot change the immutable flag (errno {Marshal.GetLastPInvokeError()}); does the helper hold CAP_LINUX_IMMUTABLE?");
                 return 1;
             }
             return 0;

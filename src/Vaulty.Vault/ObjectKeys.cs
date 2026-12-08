@@ -31,6 +31,20 @@ public static class ObjectKeys
     public static bool IsValidPrefix(string? prefix) =>
         string.IsNullOrEmpty(prefix) || IsValid(prefix.EndsWith('/') ? prefix[..^1] : prefix);
 
+    /// <summary>
+    /// True for repository content written by backups (packs, indexes, manifests) of a tenant. Content that no snapshot
+    /// claims may go after a grace period: it is what an interrupted backup left. Everything else (snapshots, keys) is
+    /// only ever removed by its claims or by releasing the tenant.
+    /// </summary>
+    public static bool IsContent(string key)
+    {
+        var segments = key.Split('/');
+        return segments.Length >= 4 && segments[0] == "tenants" && segments[2] is "packs" or "indexes" or "manifests";
+    }
+
+    /// <summary>The prefix of a tenant's objects.</summary>
+    public static string TenantPrefix(Guid tenantId) => $"tenants/{tenantId:D}/";
+
     /// <summary>The file of a valid key under the data root.</summary>
     public static string PathOf(string dataRoot, string key)
     {
