@@ -338,6 +338,10 @@ All notable changes to this project are documented in this file. The format foll
 - Nightly fuzzing never ran: the harness created its keys before libFuzzer started, so code of the instrumented
   repository assembly ran without the coverage memory and every target crashed at startup. The keys are now created on
   the first input.
+- Three findings of the first real fuzzing run. A chunk or sealed blob whose header names a data key version the
+  tenant does not have now fails as an integrity error, so verification and restore report that one object as
+  unreadable instead of stopping with an unexpected error. A pack whose trailer counts more records than can fit is now
+  rejected as a format error instead of failing with a negative list capacity. Each input is a regression test.
 - Installing the portal as an app from Edge or Chrome showed a generic letter tile instead of the Vaulty logo: the
   portal had no web app manifest and only an SVG favicon. It now serves `manifest.webmanifest` with 192 and 512 pixel
   PNG icons (also maskable), an Apple touch icon and a theme colour, all reachable without signing in.

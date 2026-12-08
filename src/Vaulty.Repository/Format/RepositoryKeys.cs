@@ -54,8 +54,10 @@ public sealed class RepositoryKeys : IDisposable
         return _objectKeys.GetOrAdd((protectedObjectId, version), k => KeyHierarchy.DeriveObjectKey(DataKeyArray(k.Item2), k.Item1));
     }
 
+    // The version comes from the header of a chunk or blob. A version the tenant does not have means the object cannot be
+    // read: an integrity failure that verification and restore report for that object, not an error that stops them.
     private byte[] DataKeyArray(int version) =>
-        _dataKeys.TryGetValue(version, out var key) ? key : throw new CryptographicException($"Data key version {version} is not available.");
+        _dataKeys.TryGetValue(version, out var key) ? key : throw new IntegrityException($"Data key version {version} is not available.");
 
     public void Dispose()
     {

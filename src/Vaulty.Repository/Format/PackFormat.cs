@@ -54,8 +54,14 @@ public static class PackFormat
         var body = pack[..^TrailerSize];
         var trailer = new BinaryParser(pack[^TrailerSize..]);
         trailer.Expect(TrailerMagic, "pack trailer");
-        var count = (int)trailer.U32();
+        var trailerCount = trailer.U32();
         if (!trailer.Bytes(32).SequenceEqual(SHA256.HashData(body))) throw new IntegrityException("Pack trailer hash does not match.");
+        // Every record is at least a record header long; a larger count cannot be true.
+        if (trailerCount > (uint)((body.Length - HeaderSize) / ChunkCodec.HeaderSize))
+        {
+            throw new RepositoryFormatException($"Pack trailer says {trailerCount} records, more than fit in the pack.");
+        }
+        var count = (int)trailerCount;
 
         var locations = new List<ChunkLocation>(Math.Min(count, 100_000));
         var offset = HeaderSize;
