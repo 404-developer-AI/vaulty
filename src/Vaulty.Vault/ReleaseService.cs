@@ -25,8 +25,10 @@ public enum ReleaseRefusal
 /// cancelled release starts over with a full waiting period; a legal hold refuses new releases and stops pending ones.
 /// Every request, cancellation, stop and application is logged and raises an alarm on the vault's own channel.
 /// </summary>
-public sealed class ReleaseService(MetadataStore metadata, TimeProvider clock, AlarmService alarms)
+public sealed class ReleaseService(MetadataStore metadata, TimeProvider clock, AlarmService alarms, IKeyVolumes? keyVolumes = null)
 {
+    private readonly IKeyVolumes _keyVolumes = keyVolumes ?? new NoKeyVolumes();
+
     public static readonly TimeSpan DefaultWait = TimeSpan.FromDays(30);
     public static readonly TimeSpan MinWait = TimeSpan.FromDays(1);
     public static readonly TimeSpan MaxWait = TimeSpan.FromDays(365);
@@ -63,6 +65,53 @@ public sealed class ReleaseService(MetadataStore metadata, TimeProvider clock, A
                 $"Release #{release.Id} requested by {requestedBy}: {Describe(release)}. It takes effect on {release.EffectiveAt:u} unless cancelled.");
         }
         return (ReleaseRefusal.None, release, created);
+    }
+
+    /// <summary>
+    /// <see cref="Request"/>, and for a tenant also the start of the key helper's own waiting period, so its key volume
+    /// can be destroyed only after both waits. A helper that fails raises an alarm; the release itself stands, and the
+    /// helper's wait then starts at the latest when shredding is asked for.
+    /// </summary>
+    public async Task<(ReleaseRefusal Refusal, Release? Release, bool Created)> RequestAsync(ReleaseRequest request, string requestedBy,
+        CancellationToken cancellationToken)
+    {
+        var result = Request(request, requestedBy);
+        if (result.Release is { Kind: ReleaseKind.Tenant } release) await KeyHelperAsync(release.Tenant, start: true, cancellationToken).ConfigureAwait(false);
+        return result;
+    }
+
+    /// <summary><see cref="Cancel"/>, and for a tenant also the end of the key helper's waiting period.</summary>
+    public async Task<Release?> CancelAsync(long id, string cancelledBy, CancellationToken cancellationToken)
+    {
+        var release = Cancel(id, cancelledBy);
+        if (release is { Kind: ReleaseKind.Tenant }) await KeyHelperAsync(release.Tenant, start: false, cancellationToken).ConfigureAwait(false);
+        return release;
+    }
+
+    /// <summary><see cref="PlaceHold"/>, and the end of the key helper's waiting period of every tenant release it stopped.</summary>
+    public async Task<IReadOnlyList<Release>> PlaceHoldAsync(LegalHoldRequest request, string placedBy, CancellationToken cancellationToken)
+    {
+        var stopped = PlaceHold(request, placedBy);
+        foreach (var release in stopped.Where(r => r.Kind == ReleaseKind.Tenant))
+        {
+            await KeyHelperAsync(release.Tenant, start: false, cancellationToken).ConfigureAwait(false);
+        }
+        return stopped;
+    }
+
+    private async Task KeyHelperAsync(Guid tenant, bool start, CancellationToken cancellationToken)
+    {
+        if (!_keyVolumes.Enabled) return;
+        try
+        {
+            if (start) await _keyVolumes.ReleaseAsync(tenant, cancellationToken).ConfigureAwait(false);
+            else await _keyVolumes.CancelAsync(tenant, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or KeyVolumeRefusedException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            alarms.Raise(AlarmService.Critical, "key-helper-failed",
+                $"The key helper could not {(start ? "start" : "stop")} the waiting period of the key volume of tenant {tenant}: {e.Message}");
+        }
     }
 
     public Release? Cancel(long id, string cancelledBy)

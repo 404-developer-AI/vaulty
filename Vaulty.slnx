@@ -15,6 +15,7 @@
     <Project Path="src/Vaulty.Repository/Vaulty.Repository.csproj" />
     <Project Path="src/Vaulty.Vault/Vaulty.Vault.csproj" />
     <Project Path="src/Vaulty.Vault.Client/Vaulty.Vault.Client.csproj" />
+    <Project Path="src/Vaulty.Vault.Keys/Vaulty.Vault.Keys.csproj" />
     <Project Path="src/Vaulty.Vault.Seal/Vaulty.Vault.Seal.csproj" />
     <Project Path="src/Vaulty.Web/Vaulty.Web.csproj" />
     <Project Path="src/Vaulty.Workers/Vaulty.Workers.csproj" />

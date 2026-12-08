@@ -38,7 +38,7 @@ public sealed class ApiBackupStorage(StorageClientFactory factory) : IBackupStor
         (await factory.SettingsAsync(cancellationToken).ConfigureAwait(false))?.Ready == true;
 
     public async Task<bool> ObjectLockAsync(CancellationToken cancellationToken = default) =>
-        (await factory.SettingsAsync(cancellationToken).ConfigureAwait(false))?.ObjectLock != false;
+        (await factory.SettingsAsync(cancellationToken).ConfigureAwait(false)) is not { IsVault: false, ObjectLock: false };
 }
 
 public sealed class RepositoryReaderFactory(NpgsqlDataSource dataSource, IBackupStorage storage, TenantKeyProvider keys) : IRepositoryReaderFactory

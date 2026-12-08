@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Creates, releases and destroys the key volume of one tenant on a vault (a ZFS dataset per tenant). The storage
+    service runs it through a fixed sudo rule; it takes only a verb and a tenant id, reads everything else from its own
+    configuration and keeps its own waiting period before it destroys anything.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>vaulty-vault-keys</AssemblyName>
+    <RootNamespace>Vaulty.Vault.Keys</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../Vaulty.Vault/KeyVolumes.cs" Link="KeyVolumes.cs" />
+  </ItemGroup>
+
+</Project>

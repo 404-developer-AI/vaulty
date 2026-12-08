@@ -221,7 +221,7 @@ else
         var choice = await Dialogs.AskBackupDataDeletionAsync(
             stopFirst ? $"Stop backing up {subject} and delete its backup data?" : $"Delete the backup data of {subject}?",
             stopFirst ? $"Running backups stop now and no new backups are made{(stopping < objects.Count ? $" ({stopping} of {objects.Count} are still backed up)" : "")}." : null,
-            subject, info.EarliestAt, stepUp: !StepUpFresh(user));
+            subject, info.EarliestAt, stepUp: !StepUpFresh(user), vaultWaitEndsAt: info.WaitEndsAt);
         if (choice is not { Delete: true }) return;
         if (!StepUpFresh(user))
         {

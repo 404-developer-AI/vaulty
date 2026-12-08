@@ -13,7 +13,7 @@ public sealed record PoolInfo(string Name, string Health, long SizeBytes, long A
 
 public sealed record StatusDto(string Version, long Objects, long Bytes, long Unsealed, bool Sealing, long FreeBytes, long TotalBytes,
     DateTimeOffset TrustedTime, DateTimeOffset SystemTime, string? ClockSuspicion, int PendingReleases, int LegalHolds, bool AlarmChannel,
-    PoolInfo? Pool = null);
+    PoolInfo? Pool = null, int ReleaseWaitDays = 30, bool KeyVolumes = false);
 
 public sealed record EventDto(long Id, DateTimeOffset At, string Severity, string Kind, string Message, bool Alarm, DateTimeOffset? SentAt);
 
@@ -37,6 +37,9 @@ public sealed record ReleaseDto(long Id, string Kind, Guid TenantId, Guid? Prote
     DateTimeOffset RequestedAt, DateTimeOffset EffectiveAt, string Status, DateTimeOffset? ClosedAt);
 
 public sealed record LegalHoldRequest(Guid TenantId, Guid? ProtectedObjectId);
+
+/// <param name="Reason">not-released, legal-hold or waiting (the key helper's own waiting period has not passed).</param>
+public sealed record ShredRefusalDto(string Reason, string Message);
 
 /// <summary>A client certificate Vaulty offers when pairing, for one role.</summary>
 /// <param name="Certificate">DER, base64.</param>

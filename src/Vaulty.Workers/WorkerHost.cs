@@ -163,6 +163,7 @@ public static class WorkerHost
         {
             builder.Services.AddSingleton<IBackupStorage>(sp => new S3BackupStorage(
                 sp.GetRequiredService<Vaulty.Infrastructure.Storage.StorageClientFactory>(), Vaulty.Infrastructure.Storage.StorageRole.Gc));
+            builder.Services.AddSingleton<Vaulty.Infrastructure.Storage.IVaultControl, Vaulty.Infrastructure.Storage.VaultControl>();
             builder.Services.AddSingleton(new Vaulty.Infrastructure.Retention.VerificationOptions());
             builder.Services.AddSingleton(new Vaulty.Infrastructure.Retention.GcOptions());
             builder.Services.AddSingleton<Vaulty.Infrastructure.Retention.VerificationService>();

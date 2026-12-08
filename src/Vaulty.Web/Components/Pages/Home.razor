@@ -467,6 +467,18 @@ else
                 }
             }
         }
+        // A deletion that waits (for a second administrator or the vault's waiting period) is shown until it happens or is
+        // withdrawn: deleting backup data is never something to find out about afterwards.
+        foreach (var alert in dashboard.OpenAlerts.Where(a => a.Kind is "tenant.deletion_pending" or "backup.data_release_pending"))
+        {
+            var customer = dashboard.Customers.FirstOrDefault(c => c.Tenants.Any(t => t.Id == alert.TenantId));
+            var tenant = customer?.Tenants.First(t => t.Id == alert.TenantId);
+            if (customer is null || tenant is null) continue;
+            var leaving = alert.Kind == "tenant.deletion_pending";
+            items.Add(new AttentionItem(2, ProtectionStatus.Partial, tenant.Name, leaving ? "Tenant" : "Backup data", "Deletion pending", alert.Message,
+                "Withdraw it if this is a mistake.", customer.Id, customer.Name, tenant.Name, $"/tenants/{tenant.Id}",
+                leaving ? "Open the tenant" : "Open the backup data", leaving ? $"/tenants/{tenant.Id}" : $"/backup-data/{tenant.Id}", null));
+        }
         return items.OrderBy(i => i.Order).ThenBy(i => i.CustomerName, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList();
     }
 

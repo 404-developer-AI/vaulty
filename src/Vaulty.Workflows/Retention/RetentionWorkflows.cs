@@ -117,7 +117,8 @@ public sealed class GcActivities(NpgsqlDataSource dataSource, GarbageCollector c
             logger.LogWarning("Garbage collection of tenant {TenantId} refused: {Reason}", tenant.TenantId, dry.Reason);
             return dry;
         }
-        if (dry.PacksDeleted == 0 && dry.SnapshotsExpired == 0 && dry.ManifestsDeleted == 0 && dry.ObjectsDeleted == 0) return dry;
+        // A released tenant on a vault always gets a real run: it may still wait for the shredding of its keys.
+        if (dry.PacksDeleted == 0 && dry.SnapshotsExpired == 0 && dry.ManifestsDeleted == 0 && dry.ObjectsDeleted == 0 && !dry.TenantReleased) return dry;
         return await collector.RunAsync(tenant.OrganizationId, tenant.TenantId, dryRun: false, ct);
     }
 

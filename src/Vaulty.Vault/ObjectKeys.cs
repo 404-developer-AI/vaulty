@@ -55,6 +55,17 @@ public static class ObjectKeys
         return segments.Length >= 4 && segments[0] == "tenants" && segments[^1] == "LATEST";
     }
 
+    /// <summary>True for a key file of a tenant (<c>tenants/{tenant}/keys/...</c>), with the tenant.</summary>
+    public static bool IsKeyFile(string key, out Guid tenant)
+    {
+        var segments = key.Split('/');
+        tenant = Guid.Empty;
+        return segments.Length >= 4 && segments[0] == "tenants" && segments[2] == "keys" && Guid.TryParseExact(segments[1], "D", out tenant);
+    }
+
+    /// <summary>The prefix of a tenant's key files.</summary>
+    public static string KeyPrefix(Guid tenantId) => $"tenants/{tenantId:D}/keys/";
+
     /// <summary>The prefix of a tenant's objects.</summary>
     public static string TenantPrefix(Guid tenantId) => $"tenants/{tenantId:D}/";
 

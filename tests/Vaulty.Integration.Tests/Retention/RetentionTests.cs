@@ -31,16 +31,32 @@ internal sealed class History : IAsyncDisposable
         _db = db;
         Clock = new FakeTimeProvider(start);
         Store = new InMemoryObjectStore(Clock);
+        Repository = Store;
         Worker = VaultyDataSource.Create(db.Worker);
         Gc = VaultyDataSource.Create(db.Gc);
         Storage = new MemoryBackupStorage(Store);
     }
 
+    /// <summary>A history whose backups go to another store (a vault), through <paramref name="storage"/>.</summary>
+    public History(PostgresDatabase db, FakeTimeProvider clock, IObjectStore repository, IBackupStorage storage)
+    {
+        _db = db;
+        Clock = clock;
+        Store = new InMemoryObjectStore(Clock);
+        Repository = repository;
+        Worker = VaultyDataSource.Create(db.Worker);
+        Gc = VaultyDataSource.Create(db.Gc);
+        Storage = storage;
+    }
+
+    /// <summary>Where backups are written and read: <see cref="Store"/> unless another store was given.</summary>
+    public IObjectStore Repository { get; }
+
     public FakeTimeProvider Clock { get; }
     public InMemoryObjectStore Store { get; }
     public NpgsqlDataSource Worker { get; }
     public NpgsqlDataSource Gc { get; }
-    public MemoryBackupStorage Storage { get; }
+    public IBackupStorage Storage { get; }
     public byte[] MasterKey { get; } = RandomNumberGenerator.GetBytes(32);
     public Guid Org { get; } = Guid.NewGuid();
     public Guid Tenant { get; } = Guid.NewGuid();
@@ -76,6 +92,8 @@ internal sealed class History : IAsyncDisposable
         }
     }
 
+    public const string SharedItem = "shared-attachment";
+
     public static byte[] Content(Guid objectId, string sourceId, int version)
     {
         var seed = BitConverter.ToInt32(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{objectId}/{sourceId}/{version}")));
@@ -86,7 +104,9 @@ internal sealed class History : IAsyncDisposable
     }
 
     /// <summary>One backup of one object at the current time: a few items change, one appears, one disappears.</summary>
-    public async Task<Guid> BackupAsync(Guid objectId, int retentionDays, int round, Random random, bool commit = true, int extraItems = 0, int removeItems = 0)
+    /// <param name="sharedItem">In the first round, also an item whose content is the same in every object (an attachment sent to several people).</param>
+    public async Task<Guid> BackupAsync(Guid objectId, int retentionDays, int round, Random random, bool commit = true, int extraItems = 0, int removeItems = 0,
+        bool sharedItem = false)
     {
         var keys = await Keys(Worker).GetAsync(Org, Tenant);
         var store = new BackupStore(Worker, Clock);
@@ -95,13 +115,14 @@ internal sealed class History : IAsyncDisposable
         await store.PrepareSnapshotAsync(target);
         var policy = new EffectivePolicy(360, retentionDays, new HashSet<string>(), false);
         var lockUntil = policy.LockUntil(Clock.GetUtcNow());
-        var writer = new RepositoryWriter(Store, keys, new PostgresChunkIndex(Worker, Org, Tenant), new RepositoryWriterOptions { LockUntil = lockUntil });
+        var writer = new RepositoryWriter(Repository, keys, new PostgresChunkIndex(Worker, Org, Tenant), new RepositoryWriterOptions { LockUntil = lockUntil });
         var items = _items[objectId];
         var changed = new List<string>();
         var removed = new List<string>();
         if (round == 0)
         {
             for (var i = 0; i < 12 + extraItems; i++) changed.Add($"item-{i}");
+            if (sharedItem) changed.Add(SharedItem);
         }
         else
         {
@@ -114,7 +135,7 @@ internal sealed class History : IAsyncDisposable
         foreach (var source in changed)
         {
             items[source] = items.GetValueOrDefault(source) + 1;
-            await using var content = new MemoryStream(Content(objectId, source, items[source]));
+            await using var content = new MemoryStream(source == SharedItem ? Content(Guid.Empty, source, 1) : Content(objectId, source, items[source]));
             var stored = await writer.WriteAsync(content);
             versions.Add(new ItemVersion(source, "inbox", "mail", $"v{items[source]}", stored.Size, Clock.GetUtcNow(), stored,
                 JsonSerializer.Serialize(new { subject = $"{source} v{items[source]}" })));
@@ -124,16 +145,16 @@ internal sealed class History : IAsyncDisposable
         await store.StageVersionsAsync(target, keys, versions);
         await store.StageRemovalsAsync(target, removed);
         if (!commit) return snapshotId;
-        var reader = new RepositoryReader(Store, keys, new PostgresChunkIndex(Worker, Org, Tenant));
+        var reader = new RepositoryReader(Repository, keys, new PostgresChunkIndex(Worker, Org, Tenant));
         await store.CommitAsync(target, keys, writer, reader, [], lockUntil, TimeSpan.FromDays(3));
         return snapshotId;
     }
 
     /// <summary>Everything a snapshot holds, read back from object storage and checked: source id → content hash.</summary>
-    public async Task<Dictionary<string, string>> ReadAsync(Guid objectId, Guid snapshotId)
+    public async Task<Dictionary<string, string>> ReadAsync(Guid objectId, Guid snapshotId, IObjectStore? from = null)
     {
         var keys = await Keys(Worker).GetAsync(Org, Tenant);
-        var reader = new RepositoryReader(Store, keys, new PostgresChunkIndex(Worker, Org, Tenant));
+        var reader = new RepositoryReader(from ?? Repository, keys, new PostgresChunkIndex(Worker, Org, Tenant));
         var root = await reader.ReadSnapshotAsync(objectId, snapshotId);
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var manifestId in root.ManifestIds)

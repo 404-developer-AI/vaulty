@@ -272,6 +272,21 @@ public sealed partial class MetadataStore
         return true;
     }
 
+    /// <summary>Whether a tenant release took effect, and whether a legal hold covers the tenant or any of its protected objects.</summary>
+    public (bool Released, bool Held) TenantState(Guid tenant)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT EXISTS (SELECT 1 FROM releases WHERE kind = 'tenant' AND status = 'applied' AND tenant = $tenant),
+                   EXISTS (SELECT 1 FROM legal_holds WHERE tenant = $tenant)
+            """;
+        command.Parameters.AddWithValue("$tenant", tenant.ToString("D"));
+        using var reader = command.ExecuteReader();
+        reader.Read();
+        return (reader.GetInt64(0) == 1, reader.GetInt64(1) == 1);
+    }
+
     // ---- legal holds
 
     /// <summary>

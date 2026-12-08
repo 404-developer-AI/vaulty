@@ -33,7 +33,8 @@ public static class BackupDataDialogExtensions
     /// Asks what happens to the backup data of protected objects (<see cref="DeleteBackupDataDialog"/>); null when cancelled.
     /// </summary>
     public static async Task<DeleteBackupDataDialog.Choice?> AskBackupDataDeletionAsync(this IDialogService dialogs, string title, string? message,
-        string subject, DateTimeOffset? earliestAt, bool stepUp, bool offerKeep = false, string keepLabel = "Exclude", string? keepText = null)
+        string subject, DateTimeOffset? earliestAt, bool stepUp, bool offerKeep = false, string keepLabel = "Exclude", string? keepText = null,
+        DateTimeOffset? vaultWaitEndsAt = null)
     {
         ArgumentNullException.ThrowIfNull(dialogs);
         var parameters = new DialogParameters<DeleteBackupDataDialog>
@@ -45,6 +46,7 @@ public static class BackupDataDialogExtensions
             { d => d.StepUp, stepUp },
             { d => d.OfferKeep, offerKeep },
             { d => d.KeepLabel, keepLabel },
+            { d => d.VaultWaitEndsAt, vaultWaitEndsAt },
         };
         if (keepText is not null) parameters.Add(d => d.KeepText, keepText);
         var dialog = await dialogs.ShowAsync<DeleteBackupDataDialog>(title, parameters,

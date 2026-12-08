@@ -245,3 +245,10 @@ public sealed class BackupDataDeletionMigration : SqlMigration
 {
     protected override string ScriptName => "0021_backup_data_deletion";
 }
+
+[DbContext(typeof(VaultyDbContext))]
+[Migration("20261111000022_VaultReleases")]
+public sealed class VaultReleasesMigration : SqlMigration
+{
+    protected override string ScriptName => "0022_vault_releases";
+}

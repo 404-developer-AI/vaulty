@@ -441,8 +441,17 @@ else
                             @switch (_deletion.State)
                             {
                                 case "active":
-                                    <p class="mt-0">Deleting a tenant stops its backups at once. A second administrator can confirm the deletion after 30 days;
-                                        until then it can be withdrawn. After confirmation the data is removed as its retention lock expires.</p>
+                                    @if (_deletion.Vault)
+                                    {
+                                        <p class="mt-0">Deleting a tenant stops its backups at once. Once a second administrator confirms, the vault's waiting period
+                                            starts; the vault raises an alarm while it runs and the deletion can be withdrawn until the vault releases the tenant. Then
+                                            all its backup data is removed and its keys are destroyed, so nothing of it can be decrypted again.</p>
+                                    }
+                                    else
+                                    {
+                                        <p class="mt-0">Deleting a tenant stops its backups at once. A second administrator can confirm the deletion after 30 days;
+                                            until then it can be withdrawn. After confirmation the data is removed as its retention lock expires.</p>
+                                    }
                                     @if (_deletion.LegalHold)
                                     {
                                         <p class="vy-muted">Release the legal hold first; a tenant on legal hold cannot be deleted.</p>
@@ -451,11 +460,21 @@ else
                                     break;
                                 case "deletion_requested":
                                     <Notice Tone="warning" Title="Deletion requested">
-                                        Requested on @Time.Absolute(_deletion.RequestedAt). Backups are stopped. A second administrator can confirm from @Time.Absolute(_deletion.ConfirmableFrom).
+                                        @if (_deletion.ReleaseAt is { } releaseAt)
+                                        {
+                                            <span>Requested on @Time.Absolute(_deletion.RequestedAt) and confirmed by a second administrator. Backups are stopped. The vault releases the tenant on @Time.Absolute(releaseAt); until then the deletion can be withdrawn.</span>
+                                        }
+                                        else
+                                        {
+                                            <span>Requested on @Time.Absolute(_deletion.RequestedAt). Backups are stopped. A second administrator can confirm from @Time.Absolute(_deletion.ConfirmableFrom)@(_deletion.Vault ? "; then the vault's waiting period starts" : "").</span>
+                                        }
                                     </Notice>
                                     <div class="d-flex gap-2">
                                         <MudButton Variant="Variant.Outlined" OnClick="WithdrawDeletionAsync" Disabled="_busy">Withdraw the request</MudButton>
-                                        @if (_deletion.RequestedBy != _userId)
+                                        @if (_deletion.ReleaseAt is not null)
+                                        {
+                                        }
+                                        else if (_deletion.RequestedBy != _userId)
                                         {
                                             <MudButton Variant="Variant.Filled" Color="Color.Error" OnClick="ConfirmDeletionAsync"
                                                        Disabled="@(_busy || Clock.GetUtcNow() < _deletion.ConfirmableFrom)">Confirm deletion</MudButton>
@@ -467,7 +486,19 @@ else
                                     </div>
                                     break;
                                 default:
-                                    <p class="mt-0">This tenant is deleted. Its data is removed as its retention lock expires.</p>
+                                    @if (_deletion.KeysShreddedAt is { } shredded)
+                                    {
+                                        <p class="mt-0">This tenant is deleted. Its keys were destroyed on @Time.Absolute(shredded): nothing of its backup data can be decrypted any more.
+                                            The encrypted database backups of this host still hold a copy of the wrapped key until they expire under their own retention.</p>
+                                    }
+                                    else if (_deletion.Vault)
+                                    {
+                                        <p class="mt-0">This tenant is deleted. Garbage collection removes its backup data and then destroys its keys.</p>
+                                    }
+                                    else
+                                    {
+                                        <p class="mt-0">This tenant is deleted. Its data is removed as its retention lock expires.</p>
+                                    }
                                     break;
                             }
                         }
@@ -724,13 +755,16 @@ else
     private async Task RequestDeletionAsync()
     {
         if (!await Dialogs.ConfirmAsync($"Request deletion of {_tenant!.DisplayName}?",
-                "Backups stop at once. A second administrator can confirm the deletion after 30 days; until then you can withdraw it.", "Request deletion",
+                _deletion?.Vault == true
+                    ? "Backups stop at once. Once a second administrator confirms, the vault's waiting period starts; until the vault releases the tenant you can withdraw it."
+                    : "Backups stop at once. A second administrator can confirm the deletion after 30 days; until then you can withdraw it.", "Request deletion",
                 danger: true, stepUp: await NeedsStepUpAsync(), typeToConfirm: _tenant.DisplayName))
         {
             return;
         }
-        await DeletionStepAsync(async (access, fresh) => await Deletion.RequestAsync(access, fresh, TenantId),
-            "Deletion requested. Backups are stopped; a second administrator can confirm in 30 days.");
+        await DeletionStepAsync(async (access, fresh) => await Deletion.RequestAsync(access, fresh, TenantId), _deletion?.Vault == true
+            ? "Deletion requested. Backups are stopped; a second administrator confirms it."
+            : "Deletion requested. Backups are stopped; a second administrator can confirm in 30 days.");
     }
 
     private string SelectionSummary
@@ -798,7 +832,8 @@ else
                 var info = await BackupData.DeletionInfoAsync(await Current.GetAsync((await AuthenticationState).User), TenantId, ids);
                 deletion = await Dialogs.AskBackupDataDeletionAsync(title, Stops, name ?? $"{ids.Count} protected objects", info.EarliestAt,
                     await NeedsStepUpAsync(), offerKeep: true,
-                    keepText: "The snapshots end with their retention, then the data is removed. Selecting them again before then keeps everything.");
+                    keepText: "The snapshots end with their retention, then the data is removed. Selecting them again before then keeps everything.",
+                    vaultWaitEndsAt: info.WaitEndsAt);
                 if (deletion is null) return;
             }
             else
@@ -932,12 +967,15 @@ else
     private async Task ConfirmDeletionAsync()
     {
         if (!await Dialogs.ConfirmAsync($"Delete {_tenant!.DisplayName}?",
-                "The tenant is deleted. Its data is removed as its retention lock expires; this cannot be undone.", "Delete the tenant",
+                _deletion?.Vault == true
+                    ? "The vault's waiting period starts now. When it ends, all backup data of the tenant is removed and its keys are destroyed; that cannot be undone. Until then the deletion can be withdrawn."
+                    : "The tenant is deleted. Its data is removed as its retention lock expires; this cannot be undone.", "Delete the tenant",
                 danger: true, stepUp: await NeedsStepUpAsync(), typeToConfirm: _tenant.DisplayName))
         {
             return;
         }
-        await DeletionStepAsync(async (access, fresh) => await Deletion.ConfirmAsync(access, fresh, TenantId), "The tenant is deleted.");
+        await DeletionStepAsync(async (access, fresh) => await Deletion.ConfirmAsync(access, fresh, TenantId),
+            _deletion?.Vault == true ? "Confirmed. The vault's waiting period runs; the vault raises an alarm until it releases the tenant." : "The tenant is deleted.");
     }
 
     private async Task DeletionStepAsync(Func<Vaulty.Infrastructure.Access.UserAccess, bool, Task> step, string done)

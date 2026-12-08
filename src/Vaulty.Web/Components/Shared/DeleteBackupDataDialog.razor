@@ -24,7 +24,11 @@
                     <div class="vy-muted ml-9 mb-2">@KeepText</div>
                 }
                 <div><MudRadio T="string" Value="@("now")" Color="Color.Error" Disabled="@(EarliestAt is not null)">Delete the backup data now</MudRadio></div>
-                @if (EarliestAt is { } earliest)
+                @if (EarliestAt is { } vaultEarliest && VaultWaitEndsAt is { } waitEnds)
+                {
+                    <div class="vy-muted ml-9 mb-2">Not possible: on the vault this data can be deleted from @Time.Absolute(vaultEarliest), the end of its retention or of the vault's waiting period (@Time.Absolute(waitEnds)), whatever comes first.</div>
+                }
+                else if (EarliestAt is { } earliest)
                 {
                     <div class="vy-muted ml-9 mb-2">Not possible: the storage is immutable and this data is locked until @Time.Absolute(earliest).</div>
                 }
@@ -52,6 +56,10 @@
                     <Notice Tone="error" Class="mt-3">
                         @(DeleteAt is { } at && at > Clock.GetUtcNow() ? $"The backup data of {Subject} is deleted from {Time.Absolute(at)}. Until then you can keep it after all." : $"The backup data of {Subject} is deleted now.")
                         Deleted backup data cannot be restored or brought back.
+                        @if (VaultWaitEndsAt is not null)
+                        {
+                            <span>The vault raises an alarm while its waiting period runs; until the vault releases the data, you can withdraw the deletion.</span>
+                        }
                     </Notice>
                 }
                 <MudCheckBox T="bool" @bind-Value="_understood" Color="Color.Error" Class="mt-1">I understand that deleted backup data cannot be brought back</MudCheckBox>
@@ -85,6 +93,8 @@
     /// <summary>Immutable storage with data that is still locked: nothing can be deleted before this moment.</summary>
     [Parameter] public DateTimeOffset? EarliestAt { get; set; }
     [Parameter] public bool StepUp { get; set; }
+    /// <summary>The storage is a vault: when its waiting period would end for a deletion asked now.</summary>
+    [Parameter] public DateTimeOffset? VaultWaitEndsAt { get; set; }
 
     private string _choice = "keep";
     private int _days = 30;
@@ -114,7 +124,7 @@
 
     private string? Problem => _choice switch
     {
-        "now" when EarliestAt is not null => "The data is locked; choose a date.",
+        "now" when EarliestAt is not null => VaultWaitEndsAt is null ? "The data is locked; choose a date." : "On the vault the data cannot be deleted now; choose a date.",
         "days" when _days < 1 => "Choose at least one day.",
         "days" when EarliestAt is { } e && DeleteAt < e => $"The data is locked until {Time.Absolute(e)}. Choose at least {Math.Ceiling((e - Clock.GetUtcNow()).TotalDays):0} days, or a date.",
         "date" when _date is null => "Choose a date.",

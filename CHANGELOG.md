@@ -69,11 +69,30 @@ All notable changes to this project are documented in this file. The format foll
   be removed again); they are removed after download and after one day at the latest.
 - `vaulty-recover` reads straight from a vault with the recovery certificate (`--vault`, `--vault-thumbprint`,
   `--vault-certificate`), which the portal hands out once as a password-protected file. It can only read.
+- Deleting backup data on a vault: deleting the data of a whole protected object becomes a release of that object on
+  the vault. The earliest date is the end of its retention or of the vault's waiting period, whatever comes first;
+  "now" is not possible while data is locked, and deletable storage does not exist on a vault. Withdrawing the
+  deletion, or selecting the object for backup again, cancels the release on the vault, until the vault has released
+  the data. Data that another protected object also holds (an attachment in two mailboxes) stays.
+- A tenant that leaves a vault: one administrator requests it, a second confirms, and the confirmation asks the vault
+  to release the tenant after its own waiting period; until then it can be withdrawn. Once the vault has released it,
+  garbage collection removes all of the tenant's backup data and destroys its keys (crypto-shredding): the wrapped
+  data keys in the database and on the vault. A shredded tenant never gets a key again.
+- Key volumes on the vault: each tenant's key files live on a ZFS dataset of their own, with their own snapshots.
+  Shredding destroys that dataset with its snapshots, so no copy of the wrapped key stays on the vault, while every
+  other tenant keeps its safety net. `vaulty-vault-keys`, run through a fixed sudo rule, creates and destroys these
+  datasets; it takes only a tenant id and keeps its own waiting period, so even a taken-over storage service cannot
+  shred a tenant before the waiting period has passed.
+- On a vault a legal hold placed in Vaulty is placed on the vault too, where it stops every pending release it covers.
+- Pending deletions (waiting for a second administrator or for the vault) are shown under "Needs attention" until they
+  happen or are withdrawn. Requests, withdrawals, the vault's release, the deletion and the shredding are audited.
 
 ### Changed
 
 - The version is now 0.2.0 in development.
 - The web service may now read and remove exports on the staging disk.
+- Garbage collection on a vault reads with the reader certificate (the garbage-collection certificate may only list,
+  delete and shred) and lets the vault decide, from its own claims, which stored objects may go.
 
 ## [0.1.0] - 2026-12-08
 

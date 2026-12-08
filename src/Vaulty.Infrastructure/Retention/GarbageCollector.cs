@@ -5,6 +5,7 @@ using Vaulty.Core.Abstractions;
 using Vaulty.Infrastructure.Audit;
 using Vaulty.Infrastructure.Backup;
 using Vaulty.Infrastructure.Database;
+using Vaulty.Infrastructure.Storage;
 using Vaulty.Repository.Engine;
 using Vaulty.Repository.Format;
 
@@ -26,10 +27,13 @@ public sealed record GcOptions
 }
 
 /// <param name="ObjectsDeleted">Protected objects whose backup data was deleted on request in this run (or would be, in a dry run).</param>
+/// <param name="TenantReleased">A leaving tenant that the vault released in this run, or would be purged.</param>
+/// <param name="KeysShredded">The tenant's keys were destroyed in this run.</param>
+/// <param name="Note">What still waits, such as the vault's key helper.</param>
 public sealed record GcReport(
     Guid RunId, bool DryRun, string State, string? Reason, int SnapshotsExpired, int LiveSnapshots, int PacksDeleted, long BytesDeleted,
     int PacksWaitingForLock, int PacksLocked, int ManifestsDeleted, int ItemRowsDeleted, long TenantBytes, IReadOnlyList<string> SampleKeys,
-    int ObjectsDeleted = 0);
+    int ObjectsDeleted = 0, bool TenantReleased = false, bool KeysShredded = false, string? Note = null);
 
 /// <summary>
 /// Garbage collection of one tenant, mark and sweep. Mark: snapshots outside retention (never under legal hold, and never
@@ -42,8 +46,13 @@ public sealed record GcReport(
 /// rows and failure records are removed and the object is reset, so a later backup starts from scratch.
 /// With deletable storage (no Object Lock on the backup bucket) the recorded lock dates are not binding: unreferenced data
 /// is removed at once.
+/// On a vault the vault has the last word: it reads with the reader certificate, a requested deletion of a protected object
+/// waits until the vault has released it (or its retention has ended), and a leaving tenant is only purged once the vault
+/// has released it. Then everything of the tenant is removed and its keys are destroyed, in the database and on the vault
+/// (crypto-shredding); a shredded tenant is never touched again.
 /// </summary>
-public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage storage, TenantKeyProvider keys, TimeProvider clock, GcOptions? options = null)
+public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage storage, TenantKeyProvider keys, TimeProvider clock, GcOptions? options = null,
+    IVaultControl? vault = null)
 {
     private readonly GcOptions _options = options ?? new GcOptions();
 
@@ -52,6 +61,14 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         var runId = Guid.CreateVersion7();
         var now = clock.GetUtcNow();
         var store = await storage.WorkerStoreAsync(cancellationToken).ConfigureAwait(false);
+        var readStore = await storage.ReadStoreAsync(cancellationToken).ConfigureAwait(false);
+        var onVault = vault is not null && await vault.IsVaultAsync(cancellationToken).ConfigureAwait(false);
+        var tenantRow = await TenantRowAsync(organizationId, tenantId, cancellationToken).ConfigureAwait(false);
+        if (tenantRow.ShreddedAt is not null)
+        {
+            // Nothing of a shredded tenant can be read; there is nothing left to collect.
+            return new GcReport(runId, dryRun, "succeeded", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, []);
+        }
         await using (var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false))
         {
             DateTimeOffset reference;
@@ -78,13 +95,29 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         }
 
         var objectLock = await storage.ObjectLockAsync(cancellationToken).ConfigureAwait(false);
-        var plan = await PlanAsync(store, organizationId, tenantId, now, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<Vaulty.Vault.ReleaseDto> releases = [];
+        var tenantReleasedNow = false;
+        if (onVault)
+        {
+            releases = await vault!.ReleasesAsync(cancellationToken).ConfigureAwait(false);
+            if (tenantRow is { State: "deletion_requested", ReleaseId: { } releaseId } && releases.Any(r => r.Id == releaseId && r.Status == "applied"))
+            {
+                tenantReleasedNow = true;
+                if (!dryRun) await RecordTenantReleasedAsync(organizationId, tenantId, releaseId, cancellationToken).ConfigureAwait(false);
+                tenantRow = tenantRow with { State = "deleted", ReleasedAt = now.UtcDateTime };
+            }
+        }
+        // A leaving tenant on a vault goes as a whole, once the vault has released it.
+        var releasedTenant = onVault && tenantRow is { State: "deleted", ReleasedAt: not null, Held: false };
+        var plan = await PlanAsync(readStore, organizationId, tenantId, now, releasedTenant, onVault ? releases : null, cancellationToken).ConfigureAwait(false);
         if (plan.RunningBackups > 0)
         {
             return await RefuseAsync(organizationId, runId, dryRun, "A backup of this tenant is running; garbage collection waits for it.", cancellationToken)
                 .ConfigureAwait(false);
         }
-        var deletable = plan.DeadPacks.Where(p => !objectLock || p.LockUntil <= now).ToList();
+        // On a vault the vault decides from its own claims (a deletion it refuses is counted as locked); the lock date in the
+        // database is what the pack was written with, not what the vault knows now.
+        var deletable = plan.DeadPacks.Where(p => !objectLock || onVault || p.LockUntil <= now).ToList();
         var deletableBytes = deletable.Sum(p => p.Size);
         if (!plan.TenantDeleted && plan.Purged.Count == 0 && plan.TenantBytes > 0 && (double)deletableBytes / plan.TenantBytes > _options.MaxDeleteFraction)
         {
@@ -106,8 +139,8 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
                 try
                 {
                     // The index file first: a pack without index file is found by a rebuild, an index file without pack is not.
-                    await DeleteIfPresentAsync(store, RepositoryLayout.Index(tenantId, pack.Hash), cancellationToken).ConfigureAwait(false);
-                    await DeleteIfPresentAsync(store, pack.ObjectKey, cancellationToken).ConfigureAwait(false);
+                    await DeleteIfPresentAsync(store, readStore, RepositoryLayout.Index(tenantId, pack.Hash), cancellationToken).ConfigureAwait(false);
+                    await DeleteIfPresentAsync(store, readStore, pack.ObjectKey, cancellationToken).ConfigureAwait(false);
                 }
                 catch (ObjectLockedException)
                 {
@@ -129,8 +162,8 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             {
                 try
                 {
-                    var head = await store.HeadAsync(key, cancellationToken).ConfigureAwait(false);
-                    if (head is null || (objectLock && head.LockUntil > now)) continue;
+                    var head = await readStore.HeadAsync(key, cancellationToken).ConfigureAwait(false);
+                    if (head is null || (objectLock && !releasedTenant && head.LockUntil > now)) continue;
                     await store.DeleteAsync(key, cancellationToken).ConfigureAwait(false);
                     if (plan.DeadManifestKeys.Contains(key)) manifestsDeleted++;
                 }
@@ -166,6 +199,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
                         UPDATE vaulty.protected_objects SET data_deleted_at = @now, delta_state = '{}', last_snapshot_id = NULL
                          WHERE tenant_id = @tenantId AND id = ANY(@purged) AND data_deleted_at IS NULL;
                         """, new { tenantId, purged, now }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+                    await BackupDataService.ResolveReleaseAlertAsync(session, tenantId, now, cancellationToken).ConfigureAwait(false);
                     foreach (var objectId in purged)
                     {
                         await AuditLog.WriteAsync(session, "system:gc", "backup.data_deleted", $"object:{objectId}",
@@ -178,9 +212,15 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             }
         }
 
+        var shredded = false;
+        string? note = null;
+        if (releasedTenant && !dryRun)
+        {
+            (shredded, note) = await PurgeAndShredAsync(store, organizationId, tenantId, runId, cancellationToken).ConfigureAwait(false);
+        }
         var report = new GcReport(runId, dryRun, "succeeded", null, plan.ExpiredSnapshots.Count, plan.LiveSnapshots, dryRun ? deletable.Count : packsDeleted,
             dryRun ? deletableBytes : bytesDeleted, plan.DeadPacks.Count - deletable.Count, locked, dryRun ? plan.DeadManifestKeys.Count : manifestsDeleted, itemRows,
-            plan.TenantBytes, deletable.Take(20).Select(p => p.ObjectKey).ToList(), plan.Purged.Count);
+            plan.TenantBytes, deletable.Take(20).Select(p => p.ObjectKey).ToList(), plan.Purged.Count, tenantReleasedNow || releasedTenant, shredded, note);
         await FinishAsync(organizationId, report, cancellationToken).ConfigureAwait(false);
         return report;
     }
@@ -190,7 +230,8 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
     private sealed record Plan(List<Guid> ExpiredSnapshots, int LiveSnapshots, Dictionary<Guid, long> LiveFrom, List<DeadPack> DeadPacks,
         HashSet<string> DeadManifestKeys, List<string> ExpiredRootKeys, long TenantBytes, int RunningBackups, bool TenantDeleted, HashSet<Guid> Purged);
 
-    private async Task<Plan> PlanAsync(IObjectStore store, Guid organizationId, Guid tenantId, DateTimeOffset now, CancellationToken cancellationToken)
+    private async Task<Plan> PlanAsync(IObjectStore store, Guid organizationId, Guid tenantId, DateTimeOffset now, bool releasedTenant,
+        IReadOnlyList<Vaulty.Vault.ReleaseDto>? vaultReleases, CancellationToken cancellationToken)
     {
         await using var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false);
         var tenant = await session.Connection.QuerySingleAsync<(string State, bool LegalHold)>(new CommandDefinition(
@@ -199,10 +240,14 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         var running = await session.Connection.ExecuteScalarAsync<int>(new CommandDefinition(
             "SELECT count(*) FROM vaulty.snapshots WHERE tenant_id = @tenantId AND state = 'staged' AND started_at > @since",
             new { tenantId, since = now - _options.FailedBackupGrace }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
-        var objects = (await session.Connection.QueryAsync<(Guid Id, string State, bool LegalHold, bool DeletionDue)>(new CommandDefinition(
+        var objects = (await session.Connection.QueryAsync<(Guid Id, string State, bool LegalHold, bool DeletionDue, long? ReleaseId, DateTime? LockedUntil)>(
+            new CommandDefinition(
             """
-            SELECT id, state, legal_hold, (data_deletion_at IS NOT NULL AND data_deletion_at <= @now AND data_deleted_at IS NULL) AS deletion_due
-              FROM vaulty.protected_objects WHERE tenant_id = @tenantId
+            SELECT o.id, o.state, o.legal_hold, (o.data_deletion_at IS NOT NULL AND o.data_deletion_at <= @now AND o.data_deleted_at IS NULL) AS deletion_due,
+                   o.data_deletion_release_id,
+                   (SELECT max(s.lock_until) FROM vaulty.snapshots s
+                     WHERE s.protected_object_id = o.id AND s.state IN ('staged', 'committed', 'partial')) AS locked_until
+              FROM vaulty.protected_objects o WHERE o.tenant_id = @tenantId
             """, new { tenantId, now }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
         var snapshots = (await session.Connection.QueryAsync<(Guid Id, Guid ObjectId, long Sequence, DateTime StartedAt)>(new CommandDefinition(
             "SELECT id, protected_object_id, sequence, started_at FROM vaulty.snapshots WHERE tenant_id = @tenantId AND state IN ('committed', 'partial')",
@@ -213,7 +258,15 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         var live = new List<(Guid Id, Guid ObjectId)>();
         var liveFrom = new Dictionary<Guid, long>();
         // Deleting on request needs the backups stopped and no legal hold; a hold placed after the request wins.
-        var purgedObjects = objects.Where(o => o.DeletionDue && o.State != "active" && !o.LegalHold && !tenant.LegalHold).Select(o => o.Id).ToHashSet();
+        // On a vault a requested deletion also waits for the vault: its release must have taken effect, or the object's
+        // retention must have ended (then its claims on the vault have ended too).
+        bool VaultAllows(long? releaseId, DateTime? lockedUntil) =>
+            vaultReleases is null || releaseId is null || vaultReleases.Any(r => r.Id == releaseId && r.Status == "applied")
+            || lockedUntil is null || new DateTimeOffset(DateTime.SpecifyKind(lockedUntil.Value, DateTimeKind.Utc)) <= now;
+        var purgedObjects = releasedTenant
+            ? objects.Select(o => o.Id).ToHashSet()
+            : objects.Where(o => o.DeletionDue && o.State != "active" && !o.LegalHold && !tenant.LegalHold && VaultAllows(o.ReleaseId, o.LockedUntil))
+                .Select(o => o.Id).ToHashSet();
         foreach (var o in objects)
         {
             var policy = await PolicyResolver.ForObjectAsync(dataSource, organizationId, tenantId, o.Id, cancellationToken).ConfigureAwait(false);
@@ -299,10 +352,79 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             tenantDeleted, purgedObjects);
     }
 
-    private static async Task DeleteIfPresentAsync(IObjectStore store, string key, CancellationToken cancellationToken)
+    private static async Task DeleteIfPresentAsync(IObjectStore store, IObjectStore readStore, string key, CancellationToken cancellationToken)
     {
-        if (await store.HeadAsync(key, cancellationToken).ConfigureAwait(false) is null) return;
+        if (await readStore.HeadAsync(key, cancellationToken).ConfigureAwait(false) is null) return;
         await store.DeleteAsync(key, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <param name="Held">A legal hold covers the tenant or one of its protected objects.</param>
+    private sealed record TenantRow(string State, long? ReleaseId, DateTime? ReleasedAt, DateTime? ShreddedAt, bool Held);
+
+    private async Task<TenantRow> TenantRowAsync(Guid organizationId, Guid tenantId, CancellationToken cancellationToken)
+    {
+        await using var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false);
+        return await session.Connection.QuerySingleAsync<TenantRow>(new CommandDefinition(
+            """
+            SELECT t.state, t.deletion_release_id AS release_id, t.deletion_released_at AS released_at, t.keys_shredded_at AS shredded_at,
+                   (t.legal_hold OR EXISTS (SELECT 1 FROM vaulty.protected_objects o WHERE o.tenant_id = t.id AND o.legal_hold)) AS held
+              FROM vaulty.tenants t WHERE t.id = @tenantId
+            """, new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+    }
+
+    /// <summary>The vault released a leaving tenant: from now on it counts as deleted. Audited.</summary>
+    private async Task RecordTenantReleasedAsync(Guid organizationId, Guid tenantId, long releaseId, CancellationToken cancellationToken)
+    {
+        await using var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false);
+        var now = clock.GetUtcNow();
+        await session.Connection.ExecuteAsync(new CommandDefinition(
+            """
+            UPDATE vaulty.tenants SET state = 'deleted', deletion_released_at = @now WHERE id = @tenantId AND state = 'deletion_requested';
+            UPDATE vaulty.alerts SET resolved_at = @now WHERE tenant_id = @tenantId AND kind = 'tenant.deletion_pending' AND resolved_at IS NULL;
+            """, new { tenantId, now }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        await AuditLog.WriteAsync(session, "system:gc", "tenant.released", $"tenant:{tenantId}", new { vault_release = releaseId }, cancellationToken)
+            .ConfigureAwait(false);
+        await session.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// After the sweep of a released tenant: removes whatever of the tenant is still on the vault (pointers and leftovers of
+    /// interrupted backups; the key files are left to the vault's shredding), then destroys the tenant's keys on the vault
+    /// and in the database. Returns whether the keys are destroyed, and why not.
+    /// </summary>
+    private async Task<(bool Shredded, string? Note)> PurgeAndShredAsync(IObjectStore store, Guid organizationId, Guid tenantId, Guid runId,
+        CancellationToken cancellationToken)
+    {
+        var keysPrefix = $"tenants/{tenantId:D}/keys/";
+        var leftovers = new List<string>();
+        await foreach (var info in store.ListAsync($"tenants/{tenantId:D}/", cancellationToken).ConfigureAwait(false))
+        {
+            if (!info.Key.StartsWith(keysPrefix, StringComparison.Ordinal)) leftovers.Add(info.Key);
+        }
+        var remaining = 0;
+        foreach (var key in leftovers)
+        {
+            try
+            {
+                await store.DeleteAsync(key, cancellationToken).ConfigureAwait(false);
+            }
+            catch (ObjectLockedException)
+            {
+                remaining++;
+            }
+        }
+        var refusal = await vault!.ShredAsync(tenantId, cancellationToken).ConfigureAwait(false);
+        if (refusal is not null) return (false, $"The vault has not shredded the tenant yet ({refusal.Reason}): {refusal.Message}");
+
+        await using var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false);
+        // Only through the database function, which checks that the tenant was released and is not on legal hold.
+        var versions = await session.Connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            "SELECT vaulty.shred_tenant_keys(@tenantId)", new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        await AuditLog.WriteAsync(session, "system:gc", "tenant.keys_shredded", $"tenant:{tenantId}",
+            new { run = runId, key_versions = versions, objects_left_on_vault = remaining }, cancellationToken).ConfigureAwait(false);
+        await session.CommitAsync(cancellationToken).ConfigureAwait(false);
+        keys.Forget(tenantId);
+        return (true, remaining > 0 ? $"{remaining} object(s) of the tenant are still on the vault; they can no longer be decrypted." : null);
     }
 
     private async Task<GcReport> RefuseAsync(Guid organizationId, Guid runId, bool dryRun, string reason, CancellationToken cancellationToken)

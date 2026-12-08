@@ -208,6 +208,9 @@ public sealed class SchemaTests(PostgresDatabase db) : IClassFixture<PostgresDat
                      "UPDATE vaulty.items SET size = 1",
                      "INSERT INTO vaulty.chunk_index (organization_id, tenant_id, chunk_hash, pack_id, \"offset\", length, plaintext_length) SELECT organization_id, tenant_id, sha256('x'::bytea), pack_id, 0, 1, 1 FROM vaulty.chunk_index LIMIT 1",
                      "DELETE FROM vaulty.tenant_keys",
+                     // Shredding keys goes only through the function, and only for a tenant the vault released.
+                     "SELECT vaulty.shred_tenant_keys(id) FROM vaulty.tenants",
+                     "SELECT vaulty.shred_tenant_keys(gen_random_uuid())",
                  })
         {
             await using var session = await OrganizationSession.BeginAsync(dataSource, a);

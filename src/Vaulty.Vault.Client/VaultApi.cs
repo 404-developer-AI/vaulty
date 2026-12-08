@@ -23,6 +23,62 @@ public sealed class VaultApi(HttpClient http)
         return await response.Content.ReadFromJsonAsync<List<EventDto>>(cancellationToken).ConfigureAwait(false) ?? [];
     }
 
+    /// <summary>Every release the vault knows, pending and closed (reader role).</summary>
+    public async Task<IReadOnlyList<ReleaseDto>> ReleasesAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await http.GetAsync("v1/releases", cancellationToken).ConfigureAwait(false);
+        Ensure(response, "releases");
+        return await response.Content.ReadFromJsonAsync<List<ReleaseDto>>(cancellationToken).ConfigureAwait(false) ?? [];
+    }
+
+    /// <summary>
+    /// Starts the release of a whole protected object or a whole tenant (admin role), or returns the pending one: requests
+    /// never stack. Throws <see cref="VaultLegalHoldException"/> when a legal hold on the vault covers it.
+    /// </summary>
+    public async Task<ReleaseDto> RequestReleaseAsync(Guid tenantId, Guid? protectedObjectId, CancellationToken cancellationToken = default)
+    {
+        var request = new ReleaseRequest(protectedObjectId is null ? "tenant" : "protected-object", tenantId, protectedObjectId, null);
+        using var response = await http.PostAsJsonAsync("v1/releases", request, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Conflict) throw new VaultLegalHoldException("A legal hold on the vault covers this release.");
+        Ensure(response, "release");
+        return await response.Content.ReadFromJsonAsync<ReleaseDto>(cancellationToken).ConfigureAwait(false)
+               ?? throw new ObjectStoreException("The vault sent an empty release.");
+    }
+
+    /// <summary>Cancels a pending release (admin role). Null when it is not pending any more (applied, stopped or cancelled).</summary>
+    public async Task<ReleaseDto?> CancelReleaseAsync(long id, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.DeleteAsync($"v1/releases/{id}", cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        Ensure(response, "cancel release");
+        return await response.Content.ReadFromJsonAsync<ReleaseDto>(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Places or lifts a legal hold on a tenant or one protected object (admin role). Placing stops pending releases it covers.</summary>
+    public async Task SetLegalHoldAsync(Guid tenantId, Guid? protectedObjectId, bool hold, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.PostAsJsonAsync(hold ? "v1/legal-holds" : "v1/legal-holds/lift", new LegalHoldRequest(tenantId, protectedObjectId),
+            cancellationToken).ConfigureAwait(false);
+        if (!hold && response.StatusCode == HttpStatusCode.NotFound) return;
+        Ensure(response, "legal hold");
+    }
+
+    /// <summary>
+    /// Crypto-shredding of a released tenant on the vault (gc role). Returns null when done, else the vault's reason:
+    /// not-released, legal-hold or waiting.
+    /// </summary>
+    public async Task<ShredRefusalDto?> ShredAsync(Guid tenantId, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.PostAsync($"v1/tenants/{tenantId:D}/shred", null, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            return await response.Content.ReadFromJsonAsync<ShredRefusalDto>(cancellationToken).ConfigureAwait(false)
+                   ?? new ShredRefusalDto("unknown", "The vault refused.");
+        }
+        Ensure(response, "shred");
+        return null;
+    }
+
     /// <summary>
     /// What one role can do, without leaving anything behind on the vault: each probe either succeeds or is refused for a
     /// reason other than permission (a missing object, a missing release). Returns (check, passed, detail).
@@ -97,9 +153,12 @@ public sealed class VaultApi(HttpClient http)
         return results;
     }
 
-    private static void Ensure(HttpResponseMessage response, string operation)
+    internal static void Ensure(HttpResponseMessage response, string operation)
     {
         if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized) throw new ObjectStoreAccessDeniedException("", operation);
         if (!response.IsSuccessStatusCode) throw new ObjectStoreException($"The vault answered {(int)response.StatusCode} to {operation}.");
     }
 }
+
+/// <summary>A legal hold on the vault covers the release that was asked for.</summary>
+public sealed class VaultLegalHoldException(string message) : ObjectStoreException(message);

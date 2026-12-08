@@ -36,6 +36,9 @@ public enum VaultOperation
     /// <summary>Place or lift a legal hold. Placing stops pending releases; lifting never restarts one.</summary>
     LegalHold,
     Delete,
+
+    /// <summary>Destroy the key files and key volume of a tenant whose release has taken effect (crypto-shredding).</summary>
+    Shred,
 }
 
 /// <summary>The fixed permission table of a vault. It is code, not configuration: nobody can widen it at run time.</summary>
@@ -49,7 +52,7 @@ public static class VaultPermissions
             VaultOperation.CommitSnapshot, VaultOperation.Touch, VaultOperation.Extend,
         ],
         [VaultRole.Reader] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List, VaultOperation.Status],
-        [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete],
+        [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete, VaultOperation.Shred],
         [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
     };

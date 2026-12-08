@@ -15,7 +15,7 @@ namespace Vaulty.Infrastructure.Tenants;
 /// a taken-over session cannot quietly stop backups. Snapshots of an excluded object are kept until their retention ends.
 /// Selecting an object again withdraws a deletion of its backup data that has not happened yet.
 /// </summary>
-public sealed class BackupSelection(NpgsqlDataSource dataSource, TimeProvider clock)
+public sealed class BackupSelection(NpgsqlDataSource dataSource, TimeProvider clock, Vaulty.Infrastructure.Storage.IVaultControl? vault = null)
 {
     public async Task<bool> ProtectsNewObjectsAsync(UserAccess access, Guid tenantId, CancellationToken cancellationToken = default)
     {
@@ -38,10 +38,15 @@ public sealed class BackupSelection(NpgsqlDataSource dataSource, TimeProvider cl
         if (!include && !stepUpFresh) throw new StepUpRequiredException();
         var now = clock.GetUtcNow();
         var ids = objectIds.Distinct().ToArray();
+        // On a vault a pending deletion is a release there: selecting the object again cancels it (refused once the vault released it).
+        var cancelled = include
+            ? await Vaulty.Infrastructure.Retention.BackupDataService.CancelVaultReleasesAsync(session, tenantId, ids, vault, cancellationToken).ConfigureAwait(false)
+            : [];
         var changed = (await session.Connection.QueryAsync<Guid>(new CommandDefinition(include
             ? """
               UPDATE vaulty.protected_objects SET state = 'active', next_run_at = coalesce(next_run_at, @now),
-                     data_deletion_at = NULL, data_deletion_requested_at = NULL, data_deletion_requested_by = NULL, data_deleted_at = NULL
+                     data_deletion_at = NULL, data_deletion_requested_at = NULL, data_deletion_requested_by = NULL, data_deleted_at = NULL,
+                     data_deletion_release_id = NULL
                WHERE tenant_id = @tenantId AND id = ANY(@ids) AND state IN ('excluded', 'paused')
               RETURNING id
               """
@@ -60,7 +65,9 @@ public sealed class BackupSelection(NpgsqlDataSource dataSource, TimeProvider cl
                 .ConfigureAwait(false);
         }
         await AuditLog.WriteAsync(session, $"user:{access.UserId}", include ? "backup.objects_selected" : "backup.objects_excluded", $"tenant:{tenantId}",
-            new { count = changed.Count, objects = changed }, cancellationToken).ConfigureAwait(false);
+            cancelled.Length == 0 ? new { count = changed.Count, objects = changed } : new { count = changed.Count, objects = changed, vault_releases_cancelled = cancelled },
+            cancellationToken).ConfigureAwait(false);
+        if (cancelled.Length > 0) await Vaulty.Infrastructure.Retention.BackupDataService.ResolveReleaseAlertAsync(session, tenantId, now, cancellationToken).ConfigureAwait(false);
         await session.CommitAsync(cancellationToken).ConfigureAwait(false);
         return changed.Count;
     }

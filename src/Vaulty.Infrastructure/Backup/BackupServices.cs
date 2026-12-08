@@ -24,25 +24,39 @@ public interface IBackupStorage
 
     /// <summary>True for immutable storage (Object Lock); false when the organization chose deletable storage.</summary>
     Task<bool> ObjectLockAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+
+    /// <summary>
+    /// The store to read with. The same as <see cref="WorkerStoreAsync"/>, except for garbage collection on a vault, where
+    /// the garbage-collection certificate may only list and delete: there it reads with the reader certificate.
+    /// </summary>
+    Task<IObjectStore> ReadStoreAsync(CancellationToken cancellationToken = default) => WorkerStoreAsync(cancellationToken);
 }
 
 /// <summary>The backup bucket through one storage identity: the worker identity by default, the garbage-collection identity in the gc service.</summary>
 public sealed class S3BackupStorage(StorageClientFactory factory, StorageRole role = StorageRole.Worker) : IBackupStorage
 {
     private readonly SemaphoreSlim _lock = new(1, 1);
-    private (string AccessKeyId, IObjectStore Store)? _cached;
+    private readonly Dictionary<StorageRole, (string AccessKeyId, IObjectStore Store)> _cached = [];
 
-    public async Task<IObjectStore> WorkerStoreAsync(CancellationToken cancellationToken = default)
+    public Task<IObjectStore> WorkerStoreAsync(CancellationToken cancellationToken = default) => StoreAsync(role, cancellationToken);
+
+    public async Task<IObjectStore> ReadStoreAsync(CancellationToken cancellationToken = default)
+    {
+        var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false);
+        return await StoreAsync(settings is { IsVault: true } && role == StorageRole.Gc ? StorageRole.Api : role, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IObjectStore> StoreAsync(StorageRole storeRole, CancellationToken cancellationToken)
     {
         var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false)
                        ?? throw new InvalidOperationException("Object storage is not configured.");
-        var keyId = settings.Identities[role].AccessKeyId;
+        var keyId = settings.Identities[storeRole].AccessKeyId;
         await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_cached is { } c && c.AccessKeyId == keyId) return c.Store;
-            var store = await factory.CreateAsync(role, cancellationToken: cancellationToken).ConfigureAwait(false);
-            _cached = (keyId, store);
+            if (_cached.TryGetValue(storeRole, out var c) && c.AccessKeyId == keyId) return c.Store;
+            var store = await factory.CreateAsync(storeRole, cancellationToken: cancellationToken).ConfigureAwait(false);
+            _cached[storeRole] = (keyId, store);
             return store;
         }
         finally
@@ -55,7 +69,7 @@ public sealed class S3BackupStorage(StorageClientFactory factory, StorageRole ro
         (await factory.SettingsAsync(cancellationToken).ConfigureAwait(false))?.Ready == true;
 
     public async Task<bool> ObjectLockAsync(CancellationToken cancellationToken = default) =>
-        (await factory.SettingsAsync(cancellationToken).ConfigureAwait(false))?.ObjectLock != false;
+        (await factory.SettingsAsync(cancellationToken).ConfigureAwait(false)) is not { IsVault: false, ObjectLock: false };
 }
 
 /// <summary>
@@ -79,9 +93,13 @@ public sealed class TenantKeyProvider(NpgsqlDataSource dataSource, IMasterKeySou
                 var service = new TenantKeyService(wrapper, await storage.WorkerStoreAsync(cancellationToken).ConfigureAwait(false), clock);
                 await using (var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false))
                 {
-                    var exists = await session.Connection.ExecuteScalarAsync<bool>(new CommandDefinition(
-                        "SELECT EXISTS (SELECT 1 FROM vaulty.tenant_keys WHERE tenant_id = @tenantId)", new { tenantId }, session.Transaction,
-                        cancellationToken: cancellationToken)).ConfigureAwait(false);
+                    var (exists, destroyed) = await session.Connection.QuerySingleAsync<(bool, bool)>(new CommandDefinition(
+                        """
+                        SELECT EXISTS (SELECT 1 FROM vaulty.tenant_keys WHERE tenant_id = @tenantId),
+                               EXISTS (SELECT 1 FROM vaulty.tenants WHERE id = @tenantId AND keys_shredded_at IS NOT NULL)
+                        """, new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+                    // A shredded tenant never gets a key again: nothing of it can be read or written any more.
+                    if (destroyed) throw new InvalidOperationException("The keys of this tenant were destroyed; its backup data can no longer be read.");
                     if (!exists)
                     {
                         await service.CreateAsync(session, tenantId, clock.GetUtcNow() + KeyFileLock, cancellationToken).ConfigureAwait(false);
@@ -103,6 +121,15 @@ public sealed class TenantKeyProvider(NpgsqlDataSource dataSource, IMasterKeySou
             }
         }
         return new RepositoryKeys(tenantId, cached.Versions.Zip(cached.Keys).ToDictionary(p => p.First, p => p.Second), cached.Shredded.Contains);
+    }
+
+    /// <summary>Drops a tenant's unwrapped keys from memory (after shredding).</summary>
+    public void Forget(Guid tenantId)
+    {
+        if (_cache.TryRemove(tenantId, out var cached))
+        {
+            foreach (var key in cached.Keys) CryptographicOperations.ZeroMemory(key);
+        }
     }
 }
 

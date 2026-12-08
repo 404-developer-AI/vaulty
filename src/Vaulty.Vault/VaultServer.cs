@@ -69,6 +69,8 @@ public static class VaultServer
         builder.Services.AddSingleton<LockService>();
         builder.Services.AddSingleton<PairingService>();
         builder.Services.AddSingleton<IPoolInspector, ZpoolInspector>();
+        builder.Services.AddSingleton<IKeyVolumes>(string.IsNullOrEmpty(options.KeyHelper) ? new NoKeyVolumes() : new HelperKeyVolumes(options.KeyHelper));
+        builder.Services.AddSingleton<ShredService>();
         builder.WebHost.ConfigureKestrel(kestrel =>
         {
             kestrel.AddServerHeader = false;
@@ -210,14 +212,14 @@ public static class VaultServer
             .AddEndpointFilter(new RequireOperation(VaultOperation.Extend));
 
         v1.MapGet("/status", async (MetadataStore metadata, IObjectSealer sealer, TrustedClock clock, AlarmService alarms, IPoolInspector pools,
-            CancellationToken ct) =>
+            IKeyVolumes keyVolumes, CancellationToken ct) =>
         {
             var (objects, bytes, unsealed) = metadata.Totals();
             var drive = new DriveInfo(Path.GetFullPath(options.DataRoot));
             var pool = await pools.InspectAsync(ct).ConfigureAwait(false);
             return Results.Ok(new StatusDto(ProductInfo.Version, objects, bytes, unsealed, sealer.Enabled, drive.AvailableFreeSpace, drive.TotalSize,
                 clock.GetUtcNow(), clock.SystemNow, clock.Suspicion, metadata.ListReleases(pendingOnly: true).Count,
-                metadata.ListLegalHolds().Count, alarms.HasChannel, pool));
+                metadata.ListLegalHolds().Count, alarms.HasChannel, pool, (int)ReleaseService.Wait(metadata).TotalDays, keyVolumes.Enabled));
         }).AddEndpointFilter(new RequireOperation(VaultOperation.Status));
 
         v1.MapGet("/events", (int? limit, MetadataStore metadata) =>
@@ -228,9 +230,9 @@ public static class VaultServer
             Results.Ok(metadata.ListReleases(pendingOnly: false).Select(Dto.From)))
             .AddEndpointFilter(new RequireOperation(VaultOperation.Status));
 
-        v1.MapPost("/releases", (ReleaseRequest request, HttpContext http, ReleaseService releases) =>
+        v1.MapPost("/releases", async (ReleaseRequest request, HttpContext http, ReleaseService releases, CancellationToken ct) =>
         {
-            var (refusal, release, created) = releases.Request(request, ClientName(http));
+            var (refusal, release, created) = await releases.RequestAsync(request, ClientName(http), ct).ConfigureAwait(false);
             return refusal switch
             {
                 ReleaseRefusal.None when created => Results.Created((string?)null, Dto.From(release!)),
@@ -240,19 +242,32 @@ public static class VaultServer
             };
         }).AddEndpointFilter(new RequireOperation(VaultOperation.RequestRelease));
 
-        v1.MapDelete("/releases/{id:long}", (long id, HttpContext http, ReleaseService releases) =>
-            releases.Cancel(id, ClientName(http)) is { } cancelled ? Results.Ok(Dto.From(cancelled)) : Results.NotFound())
+        v1.MapDelete("/releases/{id:long}", async (long id, HttpContext http, ReleaseService releases, CancellationToken ct) =>
+            await releases.CancelAsync(id, ClientName(http), ct).ConfigureAwait(false) is { } cancelled ? Results.Ok(Dto.From(cancelled)) : Results.NotFound())
             .AddEndpointFilter(new RequireOperation(VaultOperation.CancelRelease));
 
-        v1.MapPost("/legal-holds", (LegalHoldRequest request, HttpContext http, ReleaseService releases) =>
+        v1.MapPost("/legal-holds", async (LegalHoldRequest request, HttpContext http, ReleaseService releases, CancellationToken ct) =>
             request.TenantId == Guid.Empty
                 ? Results.BadRequest("A tenant is required.")
-                : Results.Ok(releases.PlaceHold(request, ClientName(http)).Select(Dto.From)))
+                : Results.Ok((await releases.PlaceHoldAsync(request, ClientName(http), ct).ConfigureAwait(false)).Select(Dto.From)))
             .AddEndpointFilter(new RequireOperation(VaultOperation.LegalHold));
 
         v1.MapPost("/legal-holds/lift", (LegalHoldRequest request, HttpContext http, ReleaseService releases) =>
             releases.LiftHold(request, ClientName(http)) ? Results.NoContent() : Results.NotFound())
             .AddEndpointFilter(new RequireOperation(VaultOperation.LegalHold));
+
+        // Crypto-shredding of a released tenant: its key files and key volume, with the volume's snapshots.
+        v1.MapPost("/tenants/{tenant:guid}/shred", async (Guid tenant, HttpContext http, ShredService shredding, CancellationToken ct) =>
+        {
+            var (outcome, message) = await shredding.ShredAsync(tenant, ClientName(http), ct).ConfigureAwait(false);
+            return outcome switch
+            {
+                ShredOutcome.Shredded => Results.NoContent(),
+                ShredOutcome.NotReleased => Results.Conflict(new ShredRefusalDto("not-released", message)),
+                ShredOutcome.LegalHold => Results.Conflict(new ShredRefusalDto("legal-hold", message)),
+                _ => Results.Conflict(new ShredRefusalDto("waiting", message)),
+            };
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.Shred));
     }
 
     private static string ClientName(HttpContext http) =>

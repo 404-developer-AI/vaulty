@@ -119,7 +119,8 @@ public sealed class RunningVault : IAsyncDisposable
     }
 
     public static async Task<RunningVault> StartAsync(IObjectSealer? sealer = null, TimeProvider? clock = null,
-        IMonotonicClock? monotonic = null, IEnumerable<IAlarmChannel>? alarmChannels = null, IPoolInspector? pool = null)
+        IMonotonicClock? monotonic = null, IEnumerable<IAlarmChannel>? alarmChannels = null, IPoolInspector? pool = null,
+        Action<Microsoft.AspNetCore.Builder.WebApplicationBuilder>? configure = null)
     {
         var dirs = new TempVaultDirs();
         var options = dirs.Options(TestCertificates.FreePort(), TestCertificates.FreePort());
@@ -132,6 +133,7 @@ public sealed class RunningVault : IAsyncDisposable
             {
                 builder.Logging.AddProvider(logs);
                 if (pool is not null) builder.Services.AddSingleton(pool);
+                configure?.Invoke(builder);
             }, monotonic, new FakeTimeServers(), alarmChannels ?? []);
         await app.StartAsync();
         return new RunningVault(dirs, options, server, app, logs);

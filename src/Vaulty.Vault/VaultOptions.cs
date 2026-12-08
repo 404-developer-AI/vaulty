@@ -29,6 +29,13 @@ public sealed class VaultOptions
     /// </summary>
     public string SealHelper { get; set; } = "";
 
+    /// <summary>
+    /// The command that runs the key helper (for example <c>/usr/bin/sudo -n /opt/vaulty-vault/bin/vaulty-vault-keys</c>),
+    /// which gives each tenant's key files a ZFS dataset of their own. Empty keeps key files on the data volume, which is
+    /// only for development and tests: shredding a tenant then cannot reach the copies in the pool's snapshots.
+    /// </summary>
+    public string KeyHelper { get; set; } = "";
+
     /// <summary>Host name in the generated server certificate.</summary>
     public string ServerName { get; set; } = Environment.MachineName;
 

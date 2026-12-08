@@ -39,7 +39,8 @@ internal sealed class LocalVault : IAsyncDisposable
     public string Address => $"127.0.0.1:{Options.Port}";
     public string Thumbprint => CertificateThumbprint.Of(Certificate);
 
-    public static async Task<LocalVault> StartAsync()
+    /// <param name="clock">The vault's clock (default the system clock); its monotonic count follows it, so moving it never looks suspicious.</param>
+    public static async Task<LocalVault> StartAsync(TimeProvider? clock = null, IKeyVolumes? keyVolumes = null)
     {
         var root = Path.Combine(Path.GetTempPath(), "vaulty-vault-it-" + Guid.NewGuid().ToString("N"));
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -58,7 +59,12 @@ internal sealed class LocalVault : IAsyncDisposable
             TimeServers = [],
         };
         var certificate = ServerCertificate.LoadOrCreate(Path.Combine(options.StateDirectory, "server.pfx"), options.ServerName, TimeProvider.System);
-        var app = VaultServer.Build(options, certificate, new NoSealer(), TimeProvider.System, b => b.Logging.ClearProviders(), alarmChannels: []);
+        var wall = clock ?? TimeProvider.System;
+        var app = VaultServer.Build(options, certificate, new NoSealer(), wall, b =>
+        {
+            b.Logging.ClearProviders();
+            if (keyVolumes is not null) b.Services.AddSingleton(keyVolumes);
+        }, new FollowingMonotonicClock(wall), alarmChannels: []);
         await app.StartAsync();
         return new LocalVault(root, options, certificate, app);
     }
@@ -72,6 +78,9 @@ internal sealed class LocalVault : IAsyncDisposable
         return certificates;
     }
 
+    /// <summary>Applies the releases whose waiting period has ended, as the vault's monitor does every minute.</summary>
+    public int ApplyDueReleases() => _app.Services.GetRequiredService<ReleaseService>().ApplyDue(_app.Services.GetRequiredService<TrustedClock>());
+
     public VaultConnection Connection(X509Certificate2 certificate) => new(new Uri($"https://{Address}/"), Thumbprint, certificate);
 
     public async ValueTask DisposeAsync()
@@ -81,6 +90,14 @@ internal sealed class LocalVault : IAsyncDisposable
         Certificate.Dispose();
         try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
+}
+
+/// <summary>A monotonic count that follows a (test) clock: time moved by the test is time that passed.</summary>
+internal sealed class FollowingMonotonicClock(TimeProvider clock) : IMonotonicClock
+{
+    private readonly DateTimeOffset _start = clock.GetUtcNow();
+
+    public TimeSpan Elapsed => clock.GetUtcNow() - _start;
 }
 
 internal sealed class VaultBackupStorage(VaultObjectStore store) : IBackupStorage

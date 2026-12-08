@@ -54,8 +54,12 @@ public sealed class FileObjectStore
 
     internal Func<PutStage, ValueTask>? CrashHook { get; set; }
 
-    public FileObjectStore(VaultOptions options, MetadataStore metadata, IObjectSealer sealer, TimeProvider clock, ILogger<FileObjectStore> logger)
+    private readonly IKeyVolumes _keyVolumes;
+
+    public FileObjectStore(VaultOptions options, MetadataStore metadata, IObjectSealer sealer, TimeProvider clock, ILogger<FileObjectStore> logger,
+        IKeyVolumes? keyVolumes = null)
     {
+        _keyVolumes = keyVolumes ?? new NoKeyVolumes();
         _options = options;
         _metadata = metadata;
         _sealer = sealer;
@@ -107,6 +111,8 @@ public sealed class FileObjectStore
                 return new PutResult(PutRefusal.HashMismatch, null);
             }
 
+            // A tenant's key files go on its own key volume, created before the first one.
+            if (ObjectKeys.IsKeyFile(key, out var keyTenant)) await _keyVolumes.EnsureAsync(keyTenant, cancellationToken).ConfigureAwait(false);
             var directory = Path.GetDirectoryName(path)!;
             Directory.CreateDirectory(directory);
             try

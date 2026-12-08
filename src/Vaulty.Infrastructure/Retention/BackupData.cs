@@ -6,6 +6,7 @@ using Vaulty.Infrastructure.Audit;
 using Vaulty.Infrastructure.Database;
 using Vaulty.Infrastructure.Restore;
 using Vaulty.Infrastructure.Storage;
+using Vaulty.Vault;
 
 namespace Vaulty.Infrastructure.Retention;
 
@@ -35,7 +36,9 @@ public sealed record BackupDataObject(Guid Id, string Kind, string? SubKind, str
 /// <summary>What deleting the backup data of some protected objects would mean.</summary>
 /// <param name="ObjectLock">Immutable storage: the data cannot be deleted before <paramref name="EarliestAt"/>.</param>
 /// <param name="EarliestAt">The first moment the data of every object can be deleted; null when it can be deleted at once.</param>
-public sealed record BackupDataDeletionInfo(bool ObjectLock, DateTimeOffset? EarliestAt);
+/// <param name="Vault">The storage is a vault: the deletion is a release with the vault's waiting period, never at once while data is locked.</param>
+/// <param name="WaitEndsAt">With a vault: when the vault's waiting period would end for a request made now.</param>
+public sealed record BackupDataDeletionInfo(bool ObjectLock, DateTimeOffset? EarliestAt, bool Vault = false, DateTimeOffset? WaitEndsAt = null);
 
 /// <summary>
 /// The overview of stored backup data per tenant and protected object, and deleting it on purpose. An administrator with
@@ -44,12 +47,22 @@ public sealed record BackupDataDeletionInfo(bool ObjectLock, DateTimeOffset? Ear
 /// it too. A legal hold refuses the deletion. With immutable storage the date is never before the Object Lock of the
 /// object's snapshots ends: nobody, Vaulty included, can delete locked data. The deletion itself is done by garbage
 /// collection under its own identity, the only one that may delete. Every request and every withdrawal is audited.
+/// On a vault the deletion is a release of the whole protected object on the vault: the earliest date is the end of the
+/// vault's waiting period or the end of the retention, whatever comes first, and never "at once" while data is locked.
+/// Withdrawing cancels the release on the vault; once the vault has released the data, it can no longer be withdrawn.
+/// Deletable storage does not exist on a vault.
 /// </summary>
-public sealed class BackupDataService(NpgsqlDataSource dataSource, PlatformSettings settings, TimeProvider clock)
+public sealed class BackupDataService(NpgsqlDataSource dataSource, PlatformSettings settings, TimeProvider clock, IVaultControl? vault = null)
 {
+    /// <summary>The alert that shows a pending deletion with the vault's waiting period under "Needs attention".</summary>
+    public const string ReleasePendingAlert = "backup.data_release_pending";
+
+    private async Task<bool> IsVaultAsync(CancellationToken cancellationToken) =>
+        vault is not null && await vault.IsVaultAsync(cancellationToken).ConfigureAwait(false);
+
     /// <summary>True for immutable storage; false when the organization chose deletable storage.</summary>
     public async Task<bool> ObjectLockAsync(CancellationToken cancellationToken = default) =>
-        (await settings.GetAsync<StorageSettings>(StorageSettings.SettingKey, cancellationToken).ConfigureAwait(false))?.ObjectLock != false;
+        (await settings.GetAsync<StorageSettings>(StorageSettings.SettingKey, cancellationToken).ConfigureAwait(false)) is not { IsVault: false, ObjectLock: false };
 
     public async Task<IReadOnlyList<BackupDataTenant>> TenantsAsync(UserAccess access, CancellationToken cancellationToken = default)
     {
@@ -114,10 +127,20 @@ public sealed class BackupDataService(NpgsqlDataSource dataSource, PlatformSetti
         var objectLock = await ObjectLockAsync(cancellationToken).ConfigureAwait(false);
         await using var session = await OrganizationSession.BeginAsync(dataSource, access, cancellationToken).ConfigureAwait(false);
         await CustomerOfAsync(session, access, tenantId, Permissions.CustomersView, cancellationToken).ConfigureAwait(false);
+        if (await IsVaultAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var waitEnds = clock.GetUtcNow() + await vault!.ReleaseWaitAsync(cancellationToken).ConfigureAwait(false);
+            var lockEnds = await LockedUntilAsync(session, tenantId, objectIds.ToArray(), cancellationToken).ConfigureAwait(false);
+            return new BackupDataDeletionInfo(true, Earliest(lockEnds, waitEnds), true, waitEnds);
+        }
         if (!objectLock) return new BackupDataDeletionInfo(false, null);
         var locked = await LockedUntilAsync(session, tenantId, objectIds.ToArray(), cancellationToken).ConfigureAwait(false);
         return new BackupDataDeletionInfo(true, locked is { } l && l > clock.GetUtcNow() ? l : null);
     }
+
+    /// <summary>On a vault: the end of the retention or of the waiting period, whatever comes first; null when the retention has already ended.</summary>
+    private DateTimeOffset? Earliest(DateTimeOffset? lockEnds, DateTimeOffset waitEnds) =>
+        lockEnds is { } l && l > clock.GetUtcNow() ? (l < waitEnds ? l : waitEnds) : null;
 
     /// <summary>
     /// Deletes the backup data of these protected objects from <paramref name="deleteAt"/> (null: at once). Every object must
@@ -150,6 +173,10 @@ public sealed class BackupDataService(NpgsqlDataSource dataSource, PlatformSetti
         }
         var now = clock.GetUtcNow();
         var at = deleteAt is { } requested && requested > now ? requested : now;
+        if (await IsVaultAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return await RequestOnVaultAsync(session, access, tenantId, ids, deleteAt, cancellationToken).ConfigureAwait(false);
+        }
         if (objectLock && await LockedUntilAsync(session, tenantId, ids, cancellationToken).ConfigureAwait(false) is { } lockedUntil && at < lockedUntil)
         {
             throw new InvalidOperationException(
@@ -169,6 +196,56 @@ public sealed class BackupDataService(NpgsqlDataSource dataSource, PlatformSetti
         return at <= now;
     }
 
+    private async Task<bool> RequestOnVaultAsync(OrganizationSession session, UserAccess access, Guid tenantId, Guid[] ids, DateTimeOffset? deleteAt,
+        CancellationToken cancellationToken)
+    {
+        var now = clock.GetUtcNow();
+        var waitEnds = now + await vault!.ReleaseWaitAsync(cancellationToken).ConfigureAwait(false);
+        var earliest = Earliest(await LockedUntilAsync(session, tenantId, ids, cancellationToken).ConfigureAwait(false), waitEnds) ?? now;
+        if (deleteAt is { } requested && requested < earliest.AddMinutes(-1))
+        {
+            throw new InvalidOperationException(
+                $"On the vault this backup data can be deleted from {earliest:d MMM yyyy, HH:mm} (UTC): the end of its retention or of the vault's waiting period, whatever comes first.");
+        }
+        var at = deleteAt is { } chosen && chosen > earliest ? chosen : earliest;
+        // The release on the vault first: when the vault refuses (a legal hold there), nothing is recorded.
+        var releases = new List<(Guid Object, ReleaseDto Release)>();
+        foreach (var id in ids)
+        {
+            try
+            {
+                releases.Add((id, await vault.RequestReleaseAsync(tenantId, id, cancellationToken).ConfigureAwait(false)));
+            }
+            catch (Vaulty.Vault.VaultLegalHoldException)
+            {
+                foreach (var (_, done) in releases) await vault.CancelReleaseAsync(done.Id, cancellationToken).ConfigureAwait(false);
+                throw new InvalidOperationException("A legal hold on the vault covers this protected object. Its backup data cannot be deleted.");
+            }
+        }
+        var changed = (await session.Connection.QueryAsync<Guid>(new CommandDefinition(
+            """
+            UPDATE vaulty.protected_objects o
+               SET data_deletion_at = @at, data_deletion_requested_at = @now, data_deletion_requested_by = @user, data_deleted_at = NULL,
+                   data_deletion_release_id = r.release_id
+              FROM unnest(@objects, @releaseIds) AS r(object_id, release_id)
+             WHERE o.tenant_id = @tenantId AND o.id = r.object_id AND o.state <> 'active' AND NOT o.legal_hold
+             RETURNING o.id
+            """, new { tenantId, at, now, user = access.UserId, objects = releases.Select(r => r.Object).ToArray(), releaseIds = releases.Select(r => r.Release.Id).ToArray() },
+            session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
+        if (changed.Count != ids.Length) throw new InvalidOperationException("A protected object changed meanwhile. Load the page again and retry.");
+        await AuditLog.WriteAsync(session, $"user:{access.UserId}", "backup.data_deletion_requested", $"tenant:{tenantId}",
+            new
+            {
+                objects = changed, delete_at = at, vault = true,
+                releases = releases.Select(r => new { @object = r.Object, release = r.Release.Id, effective_at = r.Release.EffectiveAt }),
+            }, cancellationToken).ConfigureAwait(false);
+        await Alerts.RaiseAsync(session, tenantId, null, ReleasePendingAlert, "warning",
+            $"The backup data of {changed.Count} protected object{(changed.Count == 1 ? "" : "s")} is set to be deleted from {at:d MMM yyyy}. The vault's waiting period runs until {waitEnds:d MMM yyyy}; until then the deletion can be withdrawn.",
+            null, cancellationToken).ConfigureAwait(false);
+        await session.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return at <= now;
+    }
+
     /// <summary>Withdraws a deletion that has not happened yet. Returns how many objects keep their data.</summary>
     public async Task<int> WithdrawDeletionAsync(UserAccess access, Guid tenantId, IReadOnlyCollection<Guid> objectIds, CancellationToken cancellationToken = default)
     {
@@ -176,19 +253,54 @@ public sealed class BackupDataService(NpgsqlDataSource dataSource, PlatformSetti
         ArgumentNullException.ThrowIfNull(objectIds);
         await using var session = await OrganizationSession.BeginAsync(dataSource, access, cancellationToken).ConfigureAwait(false);
         await CustomerOfAsync(session, access, tenantId, Permissions.BackupDataDelete, cancellationToken).ConfigureAwait(false);
+        var cancelled = await CancelVaultReleasesAsync(session, tenantId, objectIds.Distinct().ToArray(), vault, cancellationToken).ConfigureAwait(false);
         var changed = (await session.Connection.QueryAsync<Guid>(new CommandDefinition(
             """
             UPDATE vaulty.protected_objects
-               SET data_deletion_at = NULL, data_deletion_requested_at = NULL, data_deletion_requested_by = NULL
+               SET data_deletion_at = NULL, data_deletion_requested_at = NULL, data_deletion_requested_by = NULL, data_deletion_release_id = NULL
              WHERE tenant_id = @tenantId AND id = ANY(@ids) AND data_deletion_at IS NOT NULL AND data_deleted_at IS NULL
              RETURNING id
             """, new { tenantId, ids = objectIds.Distinct().ToArray() }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
         if (changed.Count == 0) return 0;
-        await AuditLog.WriteAsync(session, $"user:{access.UserId}", "backup.data_deletion_withdrawn", $"tenant:{tenantId}", new { objects = changed },
-            cancellationToken).ConfigureAwait(false);
+        await AuditLog.WriteAsync(session, $"user:{access.UserId}", "backup.data_deletion_withdrawn", $"tenant:{tenantId}",
+            new { objects = changed, vault_releases_cancelled = cancelled }, cancellationToken).ConfigureAwait(false);
+        await ResolveReleaseAlertAsync(session, tenantId, clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
         await session.CommitAsync(cancellationToken).ConfigureAwait(false);
         return changed.Count;
     }
+
+    /// <summary>
+    /// Cancels the vault releases of these objects' pending deletions. Refuses when the vault has already released one: its
+    /// data is no longer protected by the vault and is deleted. Returns the cancelled release ids.
+    /// </summary>
+    internal static async Task<long[]> CancelVaultReleasesAsync(OrganizationSession session, Guid tenantId, Guid[] objectIds, IVaultControl? vault,
+        CancellationToken cancellationToken)
+    {
+        var pending = (await session.Connection.QueryAsync<(Guid Id, string DisplayName, long ReleaseId)>(new CommandDefinition(
+            """
+            SELECT id, display_name, data_deletion_release_id FROM vaulty.protected_objects
+             WHERE tenant_id = @tenantId AND id = ANY(@objectIds) AND data_deletion_release_id IS NOT NULL AND data_deleted_at IS NULL
+            """, new { tenantId, objectIds }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
+        if (pending.Count == 0) return [];
+        if (vault is null) throw new InvalidOperationException("The vault of this deletion cannot be reached from here.");
+        var all = await vault.ReleasesAsync(cancellationToken).ConfigureAwait(false);
+        if (pending.FirstOrDefault(p => all.Any(r => r.Id == p.ReleaseId && r.Status == "applied")) is { DisplayName: { } released })
+        {
+            throw new InvalidOperationException($"The vault has already released the backup data of {released}; it is deleted and cannot be withdrawn.");
+        }
+        foreach (var p in pending) await vault.CancelReleaseAsync(p.ReleaseId, cancellationToken).ConfigureAwait(false);
+        return pending.Select(p => p.ReleaseId).ToArray();
+    }
+
+    /// <summary>Closes the "deletion pending on the vault" alert of a tenant once no deletion with a vault release is pending.</summary>
+    internal static Task ResolveReleaseAlertAsync(OrganizationSession session, Guid tenantId, DateTimeOffset now, CancellationToken cancellationToken) =>
+        session.Connection.ExecuteAsync(new CommandDefinition(
+            """
+            UPDATE vaulty.alerts SET resolved_at = @now
+             WHERE tenant_id = @tenantId AND kind = @kind AND resolved_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM vaulty.protected_objects o WHERE o.tenant_id = @tenantId AND o.data_deletion_release_id IS NOT NULL
+                                  AND o.data_deletion_at IS NOT NULL AND o.data_deleted_at IS NULL)
+            """, new { tenantId, now, kind = ReleasePendingAlert }, session.Transaction, cancellationToken: cancellationToken));
 
     /// <summary>The latest Object Lock of the snapshots of these objects.</summary>
     private static async Task<DateTimeOffset?> LockedUntilAsync(OrganizationSession session, Guid tenantId, Guid[] ids, CancellationToken cancellationToken) =>

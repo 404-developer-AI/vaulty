@@ -20,7 +20,7 @@ public sealed class VaultServerTests
             VaultOperation.CommitSnapshot, VaultOperation.Touch, VaultOperation.Extend,
         ],
         [VaultRole.Reader] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List, VaultOperation.Status],
-        [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete],
+        [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete, VaultOperation.Shred],
         [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
     };
@@ -65,6 +65,8 @@ public sealed class VaultServerTests
         {
             Content = JsonContent.Create(new LegalHoldRequest(Guid.NewGuid(), null)),
         },
+        // An unreleased tenant: an allowed call is refused with 409 and shreds nothing.
+        VaultOperation.Shred => new HttpRequestMessage(HttpMethod.Post, $"v1/tenants/{Guid.NewGuid():D}/shred"),
         _ => throw new ArgumentOutOfRangeException(nameof(operation)),
     };
 
@@ -92,7 +94,7 @@ public sealed class VaultServerTests
                 var allowed = Expected[role].Contains(operation);
                 var ok = operation switch
                 {
-                    VaultOperation.Delete => response.StatusCode == HttpStatusCode.Conflict,
+                    VaultOperation.Delete or VaultOperation.Shred => response.StatusCode == HttpStatusCode.Conflict,
                     VaultOperation.CancelRelease or VaultOperation.LegalHold => response.StatusCode == HttpStatusCode.NotFound,
                     _ => response.IsSuccessStatusCode,
                 };
