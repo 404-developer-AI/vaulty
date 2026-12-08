@@ -335,6 +335,9 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- Nightly fuzzing never ran: the harness created its keys before libFuzzer started, so code of the instrumented
+  repository assembly ran without the coverage memory and every target crashed at startup. The keys are now created on
+  the first input.
 - Installing the portal as an app from Edge or Chrome showed a generic letter tile instead of the Vaulty logo: the
   portal had no web app manifest and only an SVG favicon. It now serves `manifest.webmanifest` with 192 and 512 pixel
   PNG icons (also maskable), an Apple touch icon and a theme colour, all reachable without signing in.
