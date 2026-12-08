@@ -182,8 +182,9 @@ public static class WorkerHost
         builder.Services.AddSingleton<GraphUsageStore>();
         builder.Services.AddHostedService<GraphUsageFlusher>();
         builder.Services.AddSingleton<Vaulty.Infrastructure.Restore.RestoreStore>();
-        builder.Services.AddSingleton<Vaulty.Infrastructure.Restore.IExportStorage>(sp => new Vaulty.Infrastructure.Restore.S3ExportStorage(
-            sp.GetRequiredService<Vaulty.Infrastructure.Storage.StorageClientFactory>(), Vaulty.Infrastructure.Storage.StorageRole.Worker));
+        builder.Services.AddSingleton<Vaulty.Infrastructure.Restore.IExportStorage>(sp => new Vaulty.Infrastructure.Restore.ExportStorage(
+            sp.GetRequiredService<Vaulty.Infrastructure.Storage.StorageClientFactory>(), Vaulty.Infrastructure.Storage.StorageRole.Worker,
+            builder.Configuration["Vaulty:Exports:Directory"] ?? Vaulty.Infrastructure.Restore.ExportStorage.DefaultDirectory));
         builder.Services.AddSingleton<BackupStarter>();
         if (settings.Queues.Contains(TaskQueues.Backup))
         {

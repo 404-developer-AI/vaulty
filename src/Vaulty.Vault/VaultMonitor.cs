@@ -9,7 +9,7 @@ namespace Vaulty.Vault;
 /// </summary>
 public sealed class VaultMonitor(
     TrustedClock clock, ReleaseService releases, AlarmService alarms, MetadataStore metadata, ITimeServerClient timeServers,
-    VaultOptions options, ILogger<VaultMonitor> logger) : BackgroundService
+    VaultOptions options, IPoolInspector pools, ILogger<VaultMonitor> logger) : BackgroundService
 {
     public const int MinimumAgreeingTimeServers = 3;
     private static readonly TimeSpan TimeServerInterval = TimeSpan.FromHours(1);
@@ -18,6 +18,7 @@ public sealed class VaultMonitor(
     private const string DiskLevelSetting = "monitor.disk_level";
 
     private DateTimeOffset? _lastTimeServerCheck;
+    private string? _poolHealth;
     private bool _startReported;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -62,6 +63,7 @@ public sealed class VaultMonitor(
 
         releases.ApplyDue(clock);
         CheckDisk();
+        await CheckPoolAsync(cancellationToken).ConfigureAwait(false);
 
         var lastDaily = metadata.GetSetting(DailySetting) is { } d
             ? DateTimeOffset.FromUnixTimeMilliseconds(long.Parse(d, CultureInfo.InvariantCulture))
@@ -118,6 +120,17 @@ public sealed class VaultMonitor(
         }
     }
 
+    /// <summary>A pool that is not ONLINE (degraded, faulted, unavailable) is an alarm; once per hour while it lasts.</summary>
+    private async Task CheckPoolAsync(CancellationToken cancellationToken)
+    {
+        var pool = await pools.InspectAsync(cancellationToken).ConfigureAwait(false);
+        _poolHealth = pool?.Health;
+        if (pool is not null && pool.Health != "ONLINE")
+        {
+            alarms.RaiseThrottled(AlarmService.Critical, "pool-health", $"The storage pool {pool.Name} is {pool.Health}.");
+        }
+    }
+
     private void DailyStatus()
     {
         releases.Remind();
@@ -127,6 +140,7 @@ public sealed class VaultMonitor(
         if (clock.Suspicion is { } suspicion) problems.Add($"the clock is not trusted ({suspicion})");
         if (pending > 0) problems.Add($"{pending} release(s) pending");
         if (unsealed > 0) problems.Add($"{unsealed} object(s) without the immutable flag");
+        if (_poolHealth is { } health && health != "ONLINE") problems.Add($"the storage pool is {health}");
         var used = DiskUsedPercent();
         if (used >= DiskLevels[^1]) problems.Add($"storage {used}% full");
         var summary = $"{objects} objects, {bytes / (1024.0 * 1024 * 1024):0.0} GiB, storage {used}% full.";

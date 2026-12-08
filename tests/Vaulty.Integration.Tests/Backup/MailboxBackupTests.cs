@@ -47,13 +47,14 @@ internal sealed class BackupHarness : IAsyncDisposable
 
     private readonly Func<string, byte[]?> _source;
 
-    public BackupHarness(TemporalFixture fixture, MailboxSimulator simulator)
-        : this(fixture, simulator.Url, id => simulator.Items.TryGetValue(id, out var item) ? item.Data : null)
+    public BackupHarness(TemporalFixture fixture, MailboxSimulator simulator, IBackupStorage? storage = null)
+        : this(fixture, simulator.Url, id => simulator.Items.TryGetValue(id, out var item) ? item.Data : null, storage)
     {
     }
 
     /// <param name="source">The source bytes of an item by its source id, to compare restored content with (null: not compared).</param>
-    public BackupHarness(TemporalFixture fixture, string graphUrl, Func<string, byte[]?> source)
+    /// <param name="storage">Where backups go; the in-memory <see cref="Store"/> when null.</param>
+    public BackupHarness(TemporalFixture fixture, string graphUrl, Func<string, byte[]?> source, IBackupStorage? storage = null)
     {
         _fixture = fixture;
         _source = source;
@@ -61,7 +62,7 @@ internal sealed class BackupHarness : IAsyncDisposable
         Api = VaultyDataSource.Create(fixture.Database.Api);
         Restores = new Vaulty.Infrastructure.Restore.RestoreStore(VaultyDataSource.Create(fixture.Database.Worker), TimeProvider.System);
         DataSource = VaultyDataSource.Create(fixture.Database.Worker);
-        Storage = new MemoryBackupStorage(Store);
+        Storage = storage ?? new MemoryBackupStorage(Store);
         Keys = new TenantKeyProvider(DataSource, new StaticMasterKeySource(MasterKey), Storage, TimeProvider.System);
         var host = new Uri(graphUrl).Host;
         Graph = new GraphServices(new ScriptedTokens(), new GraphThrottle(), new Uri($"{graphUrl}/v1.0/"),
@@ -71,7 +72,7 @@ internal sealed class BackupHarness : IAsyncDisposable
     public string Queue { get; } = $"backup-test-{Guid.NewGuid():N}";
     public NpgsqlDataSource DataSource { get; }
     public InMemoryObjectStore Store { get; } = new();
-    public MemoryBackupStorage Storage { get; }
+    public IBackupStorage Storage { get; }
     public TenantKeyProvider Keys { get; }
     public GraphServices Graph { get; }
     public byte[] MasterKey { get; } = RandomNumberGenerator.GetBytes(32);

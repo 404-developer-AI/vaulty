@@ -166,6 +166,22 @@ public sealed partial class MetadataStore
         command.ExecuteNonQuery();
     }
 
+    /// <summary>Records or replaces a pointer; pointers stay unsealed.</summary>
+    public void PutPointer(VaultObject value)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO objects (key, size, sha256, created_ms, sealed, content) VALUES ($key, $size, $sha, $created, 0, 0)
+            ON CONFLICT (key) DO UPDATE SET size = excluded.size, sha256 = excluded.sha256, created_ms = excluded.created_ms
+            """;
+        command.Parameters.AddWithValue("$key", value.Key);
+        command.Parameters.AddWithValue("$size", value.Size);
+        command.Parameters.AddWithValue("$sha", value.Sha256);
+        command.Parameters.AddWithValue("$created", value.CreatedAt.ToUnixTimeMilliseconds());
+        command.ExecuteNonQuery();
+    }
+
     public void MarkSealed(string key)
     {
         using var connection = Open();
@@ -209,7 +225,7 @@ public sealed partial class MetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT key FROM objects WHERE sealed = 0 AND deleting = 0 ORDER BY key";
+        command.CommandText = "SELECT key FROM objects WHERE sealed = 0 AND deleting = 0 AND key NOT LIKE '%/LATEST' ORDER BY key";
         using var reader = command.ExecuteReader();
         var result = new List<string>();
         while (reader.Read()) result.Add(reader.GetString(0));
@@ -220,7 +236,10 @@ public sealed partial class MetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT count(*), coalesce(sum(size), 0), coalesce(sum(1 - sealed), 0) FROM objects WHERE deleting = 0";
+        command.CommandText = """
+            SELECT count(*), coalesce(sum(size), 0), coalesce(sum(CASE WHEN sealed = 0 AND key NOT LIKE '%/LATEST' THEN 1 ELSE 0 END), 0)
+              FROM objects WHERE deleting = 0
+            """;
         using var reader = command.ExecuteReader();
         reader.Read();
         return (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2));

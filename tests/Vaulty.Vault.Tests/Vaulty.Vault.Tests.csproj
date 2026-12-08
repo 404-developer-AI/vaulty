@@ -20,6 +20,9 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/Vaulty.Vault/Vaulty.Vault.csproj" />
+    <ProjectReference Include="../../src/Vaulty.Vault.Client/Vaulty.Vault.Client.csproj" />
+    <!-- The repository engine's roundtrip, crash-injection and golden scenarios, run here against a local vault. -->
+    <ProjectReference Include="../Vaulty.Repository.Tests/Vaulty.Repository.Tests.csproj" />
   </ItemGroup>
 
 </Project>

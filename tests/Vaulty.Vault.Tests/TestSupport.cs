@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Vaulty.Vault.Tests;
@@ -118,14 +119,20 @@ public sealed class RunningVault : IAsyncDisposable
     }
 
     public static async Task<RunningVault> StartAsync(IObjectSealer? sealer = null, TimeProvider? clock = null,
-        IMonotonicClock? monotonic = null, IEnumerable<IAlarmChannel>? alarmChannels = null)
+        IMonotonicClock? monotonic = null, IEnumerable<IAlarmChannel>? alarmChannels = null, IPoolInspector? pool = null)
     {
         var dirs = new TempVaultDirs();
         var options = dirs.Options(TestCertificates.FreePort(), TestCertificates.FreePort());
+        // A running vault takes objects as large as a real one (the repository scenarios write 32 MB packs).
+        options.MaxObjectBytes = new VaultOptions().MaxObjectBytes;
         var server = Vault.ServerCertificate.LoadOrCreate(options.ServerCertificatePath, options.ServerName, TimeProvider.System);
         var logs = new CollectingLoggerProvider();
         var app = VaultServer.Build(options, server, sealer ?? new NoSealer(), clock ?? TimeProvider.System,
-            builder => builder.Logging.AddProvider(logs), monotonic, new FakeTimeServers(), alarmChannels ?? []);
+            builder =>
+            {
+                builder.Logging.AddProvider(logs);
+                if (pool is not null) builder.Services.AddSingleton(pool);
+            }, monotonic, new FakeTimeServers(), alarmChannels ?? []);
         await app.StartAsync();
         return new RunningVault(dirs, options, server, app, logs);
     }
@@ -139,6 +146,10 @@ public sealed class RunningVault : IAsyncDisposable
     }
 
     public T Service<T>() where T : notnull => (T)_app.Services.GetService(typeof(T))!;
+
+    /// <summary>The adapter's view: the vault's address, its pinned certificate and a client certificate.</summary>
+    public VaultConnection Connection(X509Certificate2 certificate) =>
+        new(new Uri($"https://127.0.0.1:{Options.Port}/"), CertificateThumbprint.Of(ServerCertificate), certificate);
 
     public HttpClient Client(X509Certificate2? certificate) =>
         TestCertificates.HttpClientFor(Options.Port, certificate, CertificateThumbprint.Of(ServerCertificate));
@@ -191,4 +202,12 @@ public sealed class ManualClock(DateTimeOffset start) : TimeProvider
     public override DateTimeOffset GetUtcNow() => _now;
 
     public void Advance(TimeSpan span) => _now += span;
+}
+
+/// <summary>A pool whose state the test sets; null means no pool configured.</summary>
+public sealed class FakePool : IPoolInspector
+{
+    public PoolInfo? Pool { get; set; }
+
+    public Task<PoolInfo?> InspectAsync(CancellationToken cancellationToken) => Task.FromResult(Pool);
 }

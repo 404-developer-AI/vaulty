@@ -299,7 +299,10 @@ public sealed class RestoreStore(NpgsqlDataSource dataSource, TimeProvider clock
     }
 }
 
-/// <summary>The export bucket: no Object Lock, a one-day lifecycle; workers write exports, the web app reads and deletes them.</summary>
+/// <summary>
+/// Where exports go: the export bucket on S3 storage (no Object Lock, a one-day lifecycle), or a directory on the Vaulty
+/// host when the storage is a vault. Workers write exports, the web app reads and deletes them.
+/// </summary>
 public interface IExportStorage
 {
     Task<Core.Abstractions.IObjectUploads> UploadsAsync(CancellationToken cancellationToken = default);
@@ -307,11 +310,47 @@ public interface IExportStorage
     Task<Core.Abstractions.IObjectStore> StoreAsync(CancellationToken cancellationToken = default);
 }
 
-public sealed class S3ExportStorage(Storage.StorageClientFactory factory, Storage.StorageRole role) : IExportStorage
+/// <param name="directory">The export directory used with a vault (on the host's staging disk).</param>
+public sealed class ExportStorage(Storage.StorageClientFactory factory, Storage.StorageRole role, string directory) : IExportStorage
 {
+    public const string DefaultDirectory = "/var/lib/vaulty/staging/exports";
+
     public async Task<Core.Abstractions.IObjectUploads> UploadsAsync(CancellationToken cancellationToken = default) =>
-        await factory.CreateAsync(role, exportBucket: true, cancellationToken).ConfigureAwait(false);
+        await CreateAsync(cancellationToken).ConfigureAwait(false);
 
     public async Task<Core.Abstractions.IObjectStore> StoreAsync(CancellationToken cancellationToken = default) =>
-        await factory.CreateAsync(role, exportBucket: true, cancellationToken).ConfigureAwait(false);
+        await CreateAsync(cancellationToken).ConfigureAwait(false);
+
+    private async Task<ExportTarget> CreateAsync(CancellationToken cancellationToken)
+    {
+        var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false);
+        if (settings is { IsVault: true }) return new ExportTarget(new LocalExportStore(directory));
+        var s3 = await factory.CreateS3Async(role, exportBucket: true, cancellationToken).ConfigureAwait(false);
+        return new ExportTarget(s3, s3);
+    }
+
+    /// <summary>Both faces of the chosen export store.</summary>
+    private sealed class ExportTarget(Core.Abstractions.IObjectStore store, Core.Abstractions.IObjectUploads uploads)
+        : Core.Abstractions.IObjectStore, Core.Abstractions.IObjectUploads
+    {
+        public ExportTarget(LocalExportStore local) : this(local, local)
+        {
+        }
+
+        public Task<Core.Abstractions.ObjectInfo> PutAsync(string key, Stream content, Core.Abstractions.ObjectPutOptions options, CancellationToken cancellationToken = default) =>
+            store.PutAsync(key, content, options, cancellationToken);
+
+        public Task<Stream> GetAsync(string key, Core.Abstractions.ByteRange? range = null, CancellationToken cancellationToken = default) =>
+            store.GetAsync(key, range, cancellationToken);
+
+        public Task<Core.Abstractions.ObjectInfo?> HeadAsync(string key, CancellationToken cancellationToken = default) => store.HeadAsync(key, cancellationToken);
+
+        public IAsyncEnumerable<Core.Abstractions.ObjectInfo> ListAsync(string prefix, CancellationToken cancellationToken = default) =>
+            store.ListAsync(prefix, cancellationToken);
+
+        public Task DeleteAsync(string key, CancellationToken cancellationToken = default) => store.DeleteAsync(key, cancellationToken);
+
+        public Task<Core.Abstractions.IObjectUpload> BeginUploadAsync(string key, Core.Abstractions.ObjectPutOptions options, CancellationToken cancellationToken = default) =>
+            uploads.BeginUploadAsync(key, options, cancellationToken);
+    }
 }

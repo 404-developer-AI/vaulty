@@ -27,6 +27,7 @@ builder.Services.AddScoped<OrganizationSetup>();
 builder.Services.AddScoped<AccountAudit>();
 builder.Services.AddScoped<UserDirectory>();
 builder.Services.AddScoped<StorageSetupAssistant>();
+builder.Services.AddScoped<Vaulty.Infrastructure.Storage.VaultSetup>();
 builder.Services.AddSingleton<IMailSender, SmtpMailSender>();
 builder.Services.AddScoped<CustomerService>();
 builder.Services.AddScoped<TenantService>();
@@ -74,8 +75,9 @@ builder.Services.AddSingleton<Vaulty.Infrastructure.Notifications.AlertService>(
 builder.Services.AddSingleton<Vaulty.Infrastructure.Notifications.JobsService>();
 builder.Services.AddSingleton(new Vaulty.Infrastructure.Notifications.WebhookOptions());
 builder.Services.AddSingleton<Vaulty.Infrastructure.Notifications.WebhookService>();
-builder.Services.AddSingleton<Vaulty.Infrastructure.Restore.IExportStorage>(sp => new Vaulty.Infrastructure.Restore.S3ExportStorage(
-    sp.GetRequiredService<Vaulty.Infrastructure.Storage.StorageClientFactory>(), Vaulty.Infrastructure.Storage.StorageRole.Api));
+builder.Services.AddSingleton<Vaulty.Infrastructure.Restore.IExportStorage>(sp => new Vaulty.Infrastructure.Restore.ExportStorage(
+            sp.GetRequiredService<Vaulty.Infrastructure.Storage.StorageClientFactory>(), Vaulty.Infrastructure.Storage.StorageRole.Api,
+            builder.Configuration["Vaulty:Exports:Directory"] ?? Vaulty.Infrastructure.Restore.ExportStorage.DefaultDirectory));
 var temporal = new Lazy<Task<Temporalio.Client.ITemporalClient>>(async () => await Temporalio.Client.TemporalClient.ConnectAsync(
     new Temporalio.Client.TemporalClientConnectOptions(builder.Configuration["Vaulty:Temporal:Address"] ?? "127.0.0.1:7233")
     {
@@ -118,6 +120,7 @@ app.MapAccountEndpoints();
 Vaulty.Web.Browse.PreviewEndpoints.MapPreviewEndpoints(app);
 Vaulty.Web.Browse.ExportEndpoints.MapExportEndpoints(app);
 Vaulty.Web.Account.MicrosoftConnectEndpoints.MapMicrosoftConnectEndpoints(app);
+Vaulty.Web.Account.VaultEndpoints.MapVaultEndpoints(app);
 app.MapMicrosoftSignInEndpoints();
 app.MapDesignEndpoints();
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" })).AllowAnonymous();

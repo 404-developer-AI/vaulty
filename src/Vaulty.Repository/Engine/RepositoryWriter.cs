@@ -45,6 +45,9 @@ public sealed class RepositoryWriter
     private readonly IFaultInjector _faults;
     private readonly List<string> _packsWritten = [];
 
+    /// <summary>The store this writer writes to (for stores that keep data by claims, see <see cref="IRetentionClaims"/>).</summary>
+    public IObjectStore Store => _store;
+
     private MemoryStream? _pack;
     private readonly List<ChunkLocation> _pending = [];
     private readonly HashSet<ChunkId> _pendingIds = [];

@@ -11,6 +11,9 @@ public enum PutRefusal
     AlreadyExists,
     TooLarge,
     HashMismatch,
+
+    /// <summary>Replacing was asked for an object that is not a pointer, or a pointer is too large.</summary>
+    NotReplaceable,
 }
 
 public sealed record PutResult(PutRefusal Refusal, VaultObject? Object)
@@ -67,9 +70,11 @@ public sealed class FileObjectStore
         if (CrashHook is { } hook) await hook(stage).ConfigureAwait(false);
     }
 
-    public async Task<PutResult> PutAsync(string key, Stream content, byte[]? expectedSha256, CancellationToken cancellationToken)
+    public async Task<PutResult> PutAsync(string key, Stream content, byte[]? expectedSha256, CancellationToken cancellationToken,
+        bool replacePointer = false)
     {
         if (!ObjectKeys.IsValid(key)) return new PutResult(PutRefusal.InvalidKey, null);
+        if (replacePointer) return await ReplacePointerAsync(key, content, cancellationToken).ConfigureAwait(false);
         var path = ObjectKeys.PathOf(_options.DataRoot, key);
         if (File.Exists(path)) return new PutResult(PutRefusal.AlreadyExists, null);
 
@@ -136,9 +141,48 @@ public sealed class FileObjectStore
         }
     }
 
+    /// <summary>
+    /// Replaces a pointer file: written to a temporary file, flushed and renamed over the old one, so a reader sees the old
+    /// or the new content, never a mix. Pointers are never sealed.
+    /// </summary>
+    private async Task<PutResult> ReplacePointerAsync(string key, Stream content, CancellationToken cancellationToken)
+    {
+        if (!ObjectKeys.IsPointer(key)) return new PutResult(PutRefusal.NotReplaceable, null);
+        var buffer = new MemoryStream();
+        var chunk = new byte[ObjectKeys.MaxPointerBytes + 1];
+        int read;
+        while ((read = await content.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            buffer.Write(chunk, 0, read);
+            if (buffer.Length > ObjectKeys.MaxPointerBytes) return new PutResult(PutRefusal.NotReplaceable, null);
+        }
+        var bytes = buffer.ToArray();
+        var path = ObjectKeys.PathOf(_options.DataRoot, key);
+        var temp = Path.Combine(_options.TempDirectory, $"{Guid.NewGuid():N}.part");
+        try
+        {
+            await using (var file = new FileStream(temp, PrivateFile.CreateOptions(FileOptions.None)))
+            {
+                await file.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                file.Flush(flushToDisk: true);
+            }
+            var directory = Path.GetDirectoryName(path)!;
+            Directory.CreateDirectory(directory);
+            File.Move(temp, path, overwrite: true);
+            Durability.FlushDirectory(directory);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+        var stored = new VaultObject(key, bytes.Length, SHA256.HashData(bytes), _clock.GetUtcNow(), Sealed: false);
+        _metadata.PutPointer(stored);
+        return new PutResult(PutRefusal.None, stored);
+    }
+
     private async Task<VaultObject> SealAsync(VaultObject stored, CancellationToken cancellationToken)
     {
-        if (!_sealer.Enabled) return stored;
+        if (!_sealer.Enabled || ObjectKeys.IsPointer(stored.Key)) return stored;
         try
         {
             await _sealer.SealAsync(stored.Key, cancellationToken).ConfigureAwait(false);

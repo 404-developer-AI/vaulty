@@ -10,9 +10,13 @@ namespace Vaulty.Repository.Tests;
 /// snapshot); the next run of the same backup must produce exactly the snapshot of an undisturbed run, every chunk the
 /// snapshot references must be readable, and packs that no index references are reported as orphans.
 /// </summary>
-public class CrashInjectionTests(ITestOutputHelper output)
+public abstract class CrashInjectionScenarios(ITestOutputHelper output)
 {
-    private const int Runs = 50;
+    /// <summary>Runs of the scenario; every run starts from an empty store.</summary>
+    protected virtual int Runs => 50;
+
+    /// <summary>A fresh, empty store for every run.</summary>
+    protected abstract Task<IStoreUnderTest> CreateStoreAsync();
 
     [Fact]
     public async Task Fifty_crashes_at_random_points_end_in_the_same_snapshot_as_an_undisturbed_run()
@@ -24,10 +28,10 @@ public class CrashInjectionTests(ITestOutputHelper output)
         // Undisturbed reference run; also counts the fault points.
         var counting = new CountingFaults();
         using var referenceKeys = TestKeys.Fixed();
-        var referenceStore = new InMemoryObjectStore();
-        var referenceWriter = Writers.Create(referenceStore, referenceKeys, new InMemoryChunkIndex(), 64 * 1024, SmallChunks.Options, counting);
+        await using var referenceStore = await CreateStoreAsync();
+        var referenceWriter = Writers.Create(referenceStore.Store, referenceKeys, new InMemoryChunkIndex(), 64 * 1024, SmallChunks.Options, counting);
         var (reference, _) = await SyntheticCorpus.BackupAsync(referenceWriter, TestKeys.Tenant, objectId, snapshotId, items);
-        var referenceSnapshot = referenceStore.Raw(RepositoryLayout.Snapshot(TestKeys.Tenant, objectId, snapshotId));
+        var referenceSnapshot = await referenceStore.RawAsync(RepositoryLayout.Snapshot(TestKeys.Tenant, objectId, snapshotId));
         output.WriteLine($"fault points per run: {counting.Hits}");
 
         var random = new Random(20261109);
@@ -36,7 +40,8 @@ public class CrashInjectionTests(ITestOutputHelper output)
         for (var run = 0; run < Runs; run++)
         {
             using var keys = TestKeys.Fixed();
-            var store = new InMemoryObjectStore();
+            await using var sut = await CreateStoreAsync();
+            var store = sut.Store;
             var index = new InMemoryChunkIndex(); // stands in for the database: survives the crash
             var crashes = 1 + run % 3;           // one to three crashes before the run completes
             for (var c = 0; c < crashes; c++)
@@ -59,7 +64,7 @@ public class CrashInjectionTests(ITestOutputHelper output)
             var (root, contents) = await SyntheticCorpus.BackupAsync(final, TestKeys.Tenant, objectId, snapshotId, items);
 
             Assert.Equal(reference.RootHash, root.RootHash);
-            Assert.Equal(referenceSnapshot, store.Raw(RepositoryLayout.Snapshot(TestKeys.Tenant, objectId, snapshotId)));
+            Assert.Equal(referenceSnapshot, await sut.RawAsync(RepositoryLayout.Snapshot(TestKeys.Tenant, objectId, snapshotId)));
 
             // No referenced chunk is missing, and every item is byte-identical.
             var reader = new RepositoryReader(store, keys, index);
@@ -78,18 +83,23 @@ public class CrashInjectionTests(ITestOutputHelper output)
                 Assert.NotNull(await rebuilt.FindAsync(chunk));
             }
 
-            orphansTotal += await CountOrphansAsync(store, index);
+            orphansTotal += await CountOrphansAsync(sut, index);
         }
         output.WriteLine($"{Runs} runs with {crashCount} crashes identical to the undisturbed run; orphan packs reported: {orphansTotal}");
         Assert.True(crashCount >= Runs, $"only {crashCount} crashes happened");
     }
 
     /// <summary>Packs in the store that the index does not reference (left by a crash before the index update).</summary>
-    internal static async Task<int> CountOrphansAsync(InMemoryObjectStore store, IChunkIndex index)
+    internal static async Task<int> CountOrphansAsync(IStoreUnderTest store, IChunkIndex index)
     {
         var known = new HashSet<string>(StringComparer.Ordinal);
         await foreach (var hash in index.PackHashesAsync()) known.Add(hash);
-        return store.Keys.Where(k => k.EndsWith(".pack", StringComparison.Ordinal))
+        return (await store.KeysAsync()).Where(k => k.EndsWith(".pack", StringComparison.Ordinal))
             .Count(k => !known.Contains(RepositoryLayout.PackHashFromKey(k)));
     }
+}
+
+public class CrashInjectionTests(ITestOutputHelper output) : CrashInjectionScenarios(output)
+{
+    protected override Task<IStoreUnderTest> CreateStoreAsync() => Task.FromResult<IStoreUnderTest>(new InMemoryStoreUnderTest());
 }

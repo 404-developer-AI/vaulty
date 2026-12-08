@@ -5,13 +5,6 @@ using Microsoft.Extensions.Logging;
 
 namespace Vaulty.Vault;
 
-/// <summary>Identifies a client certificate: SHA-256 over the DER encoding, lower-case hex.</summary>
-public static class CertificateThumbprint
-{
-    public static string Of(X509Certificate2 certificate) =>
-        Convert.ToHexStringLower(SHA256.HashData(certificate.RawData));
-}
-
 /// <summary>
 /// Every request carries a client certificate (TLS requires one). This checks that the vault trusts it: known, not
 /// revoked and within its validity. Anything else is refused and logged; the request never reaches an endpoint.
@@ -19,6 +12,7 @@ public static class CertificateThumbprint
 public sealed class ClientAuthentication(RequestDelegate next, MetadataStore metadata, TimeProvider clock, ILogger<ClientAuthentication> logger)
 {
     public const string ClientItem = "vault.client";
+    private static readonly PathString PairPath = "/v1/pair";
 
     public async Task InvokeAsync(HttpContext context)
     {
@@ -27,6 +21,12 @@ public sealed class ClientAuthentication(RequestDelegate next, MetadataStore met
         {
             logger.LogWarning("Refused a request without a client certificate from {Remote}", context.Connection.RemoteIpAddress);
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+        if (context.Request.Path == PairPath)
+        {
+            // The client is not known before pairing; the pairing endpoint checks the proof of the code instead.
+            await next(context).ConfigureAwait(false);
             return;
         }
         var thumbprint = CertificateThumbprint.Of(certificate);

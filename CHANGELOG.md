@@ -47,10 +47,33 @@ All notable changes to this project are documented in this file. The format foll
   per hour), disk use at 80, 85 and 90 %, and a daily status that says all is well or what needs attention. Alarms that
   could not be sent are sent at the next attempt. Console commands `releases` and `events` show releases, holds and
   the log.
+- Vaulty stores backups on a vault (Settings > Storage > Pair a vault). On the vault console, `vaulty-vault pair` shows
+  a one-time code valid for 15 minutes; the administrator enters the vault's address and the code in the portal.
+  Vaulty creates one client certificate per vault role, both sides prove that they know the code over the vault's
+  own certificate (a vault or a party in between without the code cannot pair), and only then are the certificates
+  stored in the encrypted secret store and the vault certificate pinned. A wrong or expired code stores nothing on
+  either side; five wrong tries close the code. The connection test checks for every role what it may do and what it
+  may not.
+- `Vaulty.Vault.Client`: the vault behind Vaulty's object store abstraction. Uploads carry their SHA-256 and are
+  verified by the vault, requests are retried safely, refusals map to the same errors as on S3, and only the pinned
+  vault certificate is accepted. Chunking, encryption, packs, manifests and verification are unchanged; the engine's
+  roundtrip, crash-injection and golden tests also run against a local vault.
+- The worker reports every snapshot to the vault before the database calls it committed: its root, manifests, and for
+  every item version the packs and their index files, each claimed until the end of the retention. A snapshot whose
+  objects the vault does not hold is not committed.
+- The snapshot pointer (`LATEST`) is the one object a writer may replace on a vault: small, never sealed, never
+  claimed and never needed to restore anything.
+- The portal shows the vault's capacity, pool health, immutable flag, clock, pending releases, legal holds, alarm
+  channel and its recent events. The vault reports its ZFS pool and raises an alarm when the pool is not healthy.
+- Exports on a vault installation go to a directory on the Vaulty host's staging disk (a vault keeps nothing that can
+  be removed again); they are removed after download and after one day at the latest.
+- `vaulty-recover` reads straight from a vault with the recovery certificate (`--vault`, `--vault-thumbprint`,
+  `--vault-certificate`), which the portal hands out once as a password-protected file. It can only read.
 
 ### Changed
 
 - The version is now 0.2.0 in development.
+- The web service may now read and remove exports on the staging disk.
 
 ## [0.1.0] - 2026-12-08
 

@@ -2,24 +2,15 @@ using System.Globalization;
 
 namespace Vaulty.Vault;
 
-/// <summary>A request to release data sooner than its retention. Note what is missing: there is no waiting period.</summary>
-public sealed record ReleaseRequest(string Kind, Guid TenantId, Guid? ProtectedObjectId, long? ShortenBySeconds);
-
-public sealed record ReleaseDto(long Id, string Kind, Guid TenantId, Guid? ProtectedObjectId, long? ShortenBySeconds,
-    DateTimeOffset RequestedAt, DateTimeOffset EffectiveAt, string Status, DateTimeOffset? ClosedAt)
+internal static class ReleaseKinds
 {
-    public static ReleaseDto From(Release r) => new(r.Id, KindName(r.Kind), r.Tenant, r.ProtectedObject,
-        r.ShortenBy is { } by ? (long)by.TotalSeconds : null, r.RequestedAt, r.EffectiveAt, r.Status.ToString().ToLowerInvariant(), r.ClosedAt);
-
-    public static string KindName(ReleaseKind kind) => kind switch
+    public static string Name(ReleaseKind kind) => kind switch
     {
         ReleaseKind.Retention => "retention",
         ReleaseKind.ProtectedObject => "protected-object",
         _ => "tenant",
     };
 }
-
-public sealed record LegalHoldRequest(Guid TenantId, Guid? ProtectedObjectId);
 
 public enum ReleaseRefusal
 {

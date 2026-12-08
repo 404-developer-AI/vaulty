@@ -32,6 +32,9 @@ public sealed class VaultOptions
     /// <summary>Host name in the generated server certificate.</summary>
     public string ServerName { get; set; } = Environment.MachineName;
 
+    /// <summary>The ZFS pool that holds the data root; empty during development.</summary>
+    public string Pool { get; set; } = "";
+
     /// <summary>How often the vault checks its clock, applies releases and sends alarms.</summary>
     public TimeSpan MonitorInterval { get; set; } = TimeSpan.FromMinutes(1);
 

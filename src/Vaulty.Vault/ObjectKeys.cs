@@ -42,6 +42,19 @@ public static class ObjectKeys
         return segments.Length >= 4 && segments[0] == "tenants" && segments[2] is "packs" or "indexes" or "manifests";
     }
 
+    /// <summary>Largest pointer file.</summary>
+    public const int MaxPointerBytes = 256;
+
+    /// <summary>
+    /// True for a pointer of a tenant (last segment <c>LATEST</c>): a small cache file that names the newest snapshot. The
+    /// only kind of object that may be replaced; it is never sealed, claimed or needed to restore anything.
+    /// </summary>
+    public static bool IsPointer(string key)
+    {
+        var segments = key.Split('/');
+        return segments.Length >= 4 && segments[0] == "tenants" && segments[^1] == "LATEST";
+    }
+
     /// <summary>The prefix of a tenant's objects.</summary>
     public static string TenantPrefix(Guid tenantId) => $"tenants/{tenantId:D}/";
 

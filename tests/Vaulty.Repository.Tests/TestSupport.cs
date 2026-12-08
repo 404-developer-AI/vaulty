@@ -182,7 +182,7 @@ internal static class SmallChunks
 
 internal static class Writers
 {
-    public static RepositoryWriter Create(InMemoryObjectStore store, RepositoryKeys keys, IChunkIndex index, int packSize = 1024 * 1024,
+    public static RepositoryWriter Create(Core.Abstractions.IObjectStore store, RepositoryKeys keys, IChunkIndex index, int packSize = 1024 * 1024,
         ChunkerOptions? chunker = null, IFaultInjector? faults = null) =>
         new(store, keys, index, new RepositoryWriterOptions
         {
@@ -190,4 +190,38 @@ internal static class Writers
             PackTargetSize = packSize,
             Chunker = chunker ?? ChunkerOptions.Default,
         }, faults);
+}
+
+/// <summary>
+/// The object store a repository scenario runs against, with the raw access a test needs to inspect or damage what is
+/// stored. The scenarios run against the in-memory store here and against a local vault in the vault tests.
+/// </summary>
+public interface IStoreUnderTest : IAsyncDisposable
+{
+    Core.Abstractions.IObjectStore Store { get; }
+
+    Task<byte[]> RawAsync(string key);
+
+    Task<IReadOnlyList<string>> KeysAsync();
+
+    Task CorruptBitAsync(string key, long byteOffset, int bit = 0);
+}
+
+public sealed class InMemoryStoreUnderTest : IStoreUnderTest
+{
+    private readonly InMemoryObjectStore _store = new();
+
+    public Core.Abstractions.IObjectStore Store => _store;
+
+    public Task<byte[]> RawAsync(string key) => Task.FromResult(_store.Raw(key));
+
+    public Task<IReadOnlyList<string>> KeysAsync() => Task.FromResult<IReadOnlyList<string>>(_store.Keys.ToList());
+
+    public Task CorruptBitAsync(string key, long byteOffset, int bit = 0)
+    {
+        _store.CorruptBit(key, byteOffset, bit);
+        return Task.CompletedTask;
+    }
+
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../Vaulty.Core/Vaulty.Core.csproj" />
+    <ProjectReference Include="../Vaulty.Vault.Client/Vaulty.Vault.Client.csproj" />
   </ItemGroup>
 
   <ItemGroup>

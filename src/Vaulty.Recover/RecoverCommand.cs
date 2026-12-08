@@ -10,12 +10,13 @@ public static class RecoverCommand
 {
     public const string SecretKeyVariable = "VAULTY_RECOVER_SECRET_ACCESS_KEY";
     public const string MasterKeyVariable = "VAULTY_RECOVER_MASTER_KEY";
+    public const string CertificatePasswordVariable = "VAULTY_RECOVER_CERTIFICATE_PASSWORD";
 
     public const string Usage = """
         vaulty-recover: rebuild a tenant from object storage alone, without the Vaulty database.
 
         Usage:
-          vaulty-recover --tenant <id> --out <empty directory> --master-key-file <file> (--store-dir <dir> | S3 options) [options]
+          vaulty-recover --tenant <id> --out <empty directory> --master-key-file <file> (--store-dir <dir> | S3 options | vault options) [options]
 
         Object storage (read access is enough):
           --store-dir <dir>          a local copy of the backup bucket (for example made with a sync tool)
@@ -23,6 +24,11 @@ public static class RecoverCommand
           --region <region>          S3 region
           --bucket <name>            the backup bucket
           --access-key-id <id>       access key id; the secret key is read from VAULTY_RECOVER_SECRET_ACCESS_KEY
+
+        Vaulty Vault (the recovery certificate from Settings > Storage; it can only read):
+          --vault <address>          the vault, for example vault.example.com:8475
+          --vault-thumbprint <hex>   the vault's certificate (SHA-256) as shown in Settings > Storage and on the vault console
+          --vault-certificate <file> the recovery certificate (.p12); its password is read from VAULTY_RECOVER_CERTIFICATE_PASSWORD
 
         Keys:
           --master-key-file <file>   the recovery copy of the host master key (base64), or set VAULTY_RECOVER_MASTER_KEY
@@ -91,7 +97,7 @@ public static class RecoverCommand
             return 1;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or CryptographicException or FormatException
-                                   or Amazon.S3.AmazonS3Exception or Amazon.Runtime.AmazonServiceException or HttpRequestException)
+                                   or Amazon.S3.AmazonS3Exception or Amazon.Runtime.AmazonServiceException or HttpRequestException or ObjectStoreException)
         {
             await error.WriteLineAsync($"Recovery stopped: {ex.Message}").ConfigureAwait(false);
             return 1;
@@ -126,6 +132,21 @@ public static class RecoverCommand
     private static IObjectStore CreateStore(RecoverOptions options, Func<string, string?> environment)
     {
         if (options.StoreDirectory is { } directory) return new DirectoryObjectStore(directory);
+        if (options.Vault is { } vault)
+        {
+            Uri address;
+            try
+            {
+                address = VaultSetup.ParseAddress(vault);
+            }
+            catch (StorageSetupException ex)
+            {
+                throw new RecoveryException(ex.Message);
+            }
+            var certificate = Vaulty.Vault.VaultClientCertificates.Import(File.ReadAllBytes(options.VaultCertificate!), environment(CertificatePasswordVariable));
+            if (!certificate.HasPrivateKey) throw new RecoveryException("The recovery certificate file has no private key.");
+            return new Vaulty.Vault.VaultObjectStore(new Vaulty.Vault.VaultConnection(address, options.VaultThumbprint!, certificate));
+        }
         var secret = environment(SecretKeyVariable);
         if (string.IsNullOrEmpty(secret)) throw new RecoveryException($"Set {SecretKeyVariable} to the secret access key.");
         using var secretKey = new Secret("recover.secret-access-key", 1, System.Text.Encoding.UTF8.GetBytes(secret));
@@ -142,6 +163,9 @@ public sealed class RecoverOptions
     public string? Region { get; private set; }
     public string? Bucket { get; private set; }
     public string? AccessKeyId { get; private set; }
+    public string? Vault { get; private set; }
+    public string? VaultThumbprint { get; private set; }
+    public string? VaultCertificate { get; private set; }
     public string? MasterKeyFile { get; private set; }
     public int? MasterKeyVersion { get; private set; }
     public List<Guid> Objects { get; } = [];
@@ -167,6 +191,9 @@ public sealed class RecoverOptions
                 case "--region": o.Region = Value(); break;
                 case "--bucket": o.Bucket = Value(); break;
                 case "--access-key-id": o.AccessKeyId = Value(); break;
+                case "--vault": o.Vault = Value(); break;
+                case "--vault-thumbprint": o.VaultThumbprint = Value().Replace(":", "", StringComparison.Ordinal).ToLowerInvariant(); break;
+                case "--vault-certificate": o.VaultCertificate = Value(); break;
                 case "--master-key-file": o.MasterKeyFile = Value(); break;
                 case "--master-key-version":
                     o.MasterKeyVersion = int.TryParse(Value(), out var v) && v > 0 ? v : throw new RecoveryException("--master-key-version must be a positive number.");
@@ -181,10 +208,25 @@ public sealed class RecoverOptions
         if (o.TenantId is null) throw new RecoveryException("--tenant is required.");
         if (string.IsNullOrEmpty(o.OutputDirectory)) throw new RecoveryException("--out is required.");
         var s3 = o.Endpoint is not null || o.Bucket is not null || o.AccessKeyId is not null || o.Region is not null;
-        if (o.StoreDirectory is not null && s3) throw new RecoveryException("Use either --store-dir or the S3 options, not both.");
-        if (o.StoreDirectory is null && (o.Endpoint is null || o.Bucket is null || o.AccessKeyId is null || o.Region is null))
+        var vault = o.Vault is not null || o.VaultThumbprint is not null || o.VaultCertificate is not null;
+        if ((o.StoreDirectory is not null ? 1 : 0) + (s3 ? 1 : 0) + (vault ? 1 : 0) > 1)
         {
-            throw new RecoveryException("Give --store-dir, or all of --endpoint, --region, --bucket and --access-key-id.");
+            throw new RecoveryException("Use one source: --store-dir, the S3 options or the vault options.");
+        }
+        if (vault)
+        {
+            if (o.Vault is null || o.VaultThumbprint is null || o.VaultCertificate is null)
+            {
+                throw new RecoveryException("A vault needs --vault, --vault-thumbprint and --vault-certificate.");
+            }
+            if (o.VaultThumbprint.Length != 64 || !o.VaultThumbprint.All(Uri.IsHexDigit))
+            {
+                throw new RecoveryException("--vault-thumbprint is the 64-character SHA-256 of the vault certificate.");
+            }
+        }
+        else if (o.StoreDirectory is null && (o.Endpoint is null || o.Bucket is null || o.AccessKeyId is null || o.Region is null))
+        {
+            throw new RecoveryException("Give --store-dir, the vault options, or all of --endpoint, --region, --bucket and --access-key-id.");
         }
         return o;
     }

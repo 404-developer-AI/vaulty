@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Dapper;
 using Npgsql;
+using Vaulty.Core.Abstractions;
 using Vaulty.Core.Crypto;
 using Vaulty.Infrastructure.Database;
 using Vaulty.Repository.Engine;
@@ -435,6 +436,14 @@ public sealed class BackupStore(NpgsqlDataSource dataSource, TimeProvider clock)
         var root = new SnapshotRoot(target.TenantId, target.ProtectedObjectId, target.SnapshotId, startedAt,
             partial ? SnapshotOutcome.Partial : SnapshotOutcome.Committed, countsJson, exceptionsJson, manifestIds);
         var rootHash = await writer.CommitSnapshotAsync(root, cancellationToken).ConfigureAwait(false);
+        if (writer.Store is IRetentionClaims claims)
+        {
+            // Storage that keeps data by claims (a vault): before the database calls the snapshot committed, the vault must
+            // hold and keep every object it uses. A missing object fails the commit; the retry writes it again.
+            var used = await KeysUsedAsync(target, members.Select(m => m.Id).ToArray(), manifestIds, cancellationToken).ConfigureAwait(false);
+            await claims.ClaimSnapshotAsync(target.TenantId, target.ProtectedObjectId, target.SnapshotId, lockUntil, used, cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         await using (var session = await Session(target, cancellationToken).ConfigureAwait(false))
         {
@@ -502,6 +511,34 @@ public sealed class BackupStore(NpgsqlDataSource dataSource, TimeProvider clock)
             await session.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         return new CommitResult(partial, counts, allExceptions, rootHash);
+    }
+
+    /// <summary>
+    /// Every object a snapshot needs to be restored, with or without the database: its root, its manifests, and for every
+    /// chunk of every item version it contains (content and preview) the pack and the pack's index file.
+    /// </summary>
+    private async Task<List<string>> KeysUsedAsync(BackupTarget target, Guid[] itemIds, IReadOnlyList<byte[]> manifestIds, CancellationToken cancellationToken)
+    {
+        var keys = new List<string> { RepositoryLayout.Snapshot(target.TenantId, target.ProtectedObjectId, target.SnapshotId) };
+        keys.AddRange(manifestIds.Select(m => RepositoryLayout.Manifest(target.TenantId, Convert.ToHexStringLower(m))));
+        await using var session = await Session(target, cancellationToken).ConfigureAwait(false);
+        var packs = await session.Connection.QueryAsync<string>(new CommandDefinition(
+            """
+            WITH versions AS (
+                SELECT coalesce(i.content_chunks, '') || coalesce(i.preview_chunks, '') AS chunks
+                  FROM vaulty.items i WHERE i.tenant_id = @TenantId AND i.id = ANY(@itemIds)
+            ),
+            ids AS (SELECT DISTINCT substring(v.chunks FROM g * 32 + 1 FOR 32) AS chunk FROM versions v, generate_series(0, length(v.chunks) / 32 - 1) g)
+            SELECT DISTINCT p.object_key FROM ids
+              JOIN vaulty.chunk_index c ON c.tenant_id = @TenantId AND c.chunk_hash = ids.chunk
+              JOIN vaulty.packs p ON p.id = c.pack_id
+            """, new { target.TenantId, itemIds }, session.Transaction, commandTimeout: 600, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        foreach (var pack in packs)
+        {
+            keys.Add(pack);
+            keys.Add(RepositoryLayout.Index(target.TenantId, RepositoryLayout.PackHashFromKey(pack)));
+        }
+        return keys;
     }
 
     /// <summary>

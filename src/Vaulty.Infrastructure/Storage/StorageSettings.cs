@@ -60,10 +60,40 @@ public sealed record StorageSettings(
 
     public static string SecretName(StorageRole role) => $"storage.{role.ToString().ToLowerInvariant()}.secret_key";
 
+    /// <summary>Set when the storage is a paired vault (<see cref="Provider"/> "vault") instead of an S3 account.</summary>
+    [JsonPropertyName("vault")] public VaultSettings? Vault { get; init; }
+
+    [JsonIgnore] public bool IsVault => Provider == VaultSettings.ProviderName && Vault is not null;
+
     /// <summary>A first backup can only be planned when every connection check passed.</summary>
     [JsonIgnore] public bool Ready => LastTest is { Passed: true };
 
     public string ServiceUrlFor(string region) => WasabiRegions.ServiceUrl(region);
+}
+
+/// <summary>
+/// A paired vault: its address, the thumbprint of its certificate (pinned) and the thumbprint of Vaulty's client
+/// certificate per vault role. The certificates with their private keys are in the secrets store under
+/// <see cref="SecretName"/>.
+/// </summary>
+public sealed record VaultSettings(
+    [property: JsonPropertyName("address")] string Address,
+    [property: JsonPropertyName("server_thumbprint")] string ServerThumbprint,
+    [property: JsonPropertyName("server_name")] string ServerName,
+    [property: JsonPropertyName("paired_at")] DateTimeOffset PairedAt,
+    [property: JsonPropertyName("certificates")] IReadOnlyDictionary<string, string> Certificates)
+{
+    public const string ProviderName = "vault";
+
+    public static string SecretName(string vaultRole) => $"vault.{vaultRole}.certificate";
+
+    /// <summary>The vault role behind each storage identity: restores and the API read, workers write, gc deletes.</summary>
+    public static string RoleOf(StorageRole role) => role switch
+    {
+        StorageRole.Api => Vaulty.Vault.VaultRoleNames.Reader,
+        StorageRole.Worker => Vaulty.Vault.VaultRoleNames.Worker,
+        _ => Vaulty.Vault.VaultRoleNames.Gc,
+    };
 }
 
 public static class WasabiRegions
@@ -116,7 +146,33 @@ public sealed class StorageClientFactory(PlatformSettings settings, ISecretStore
     public async Task<StorageSettings?> SettingsAsync(CancellationToken cancellationToken = default) =>
         await settings.GetAsync<StorageSettings>(StorageSettings.SettingKey, cancellationToken).ConfigureAwait(false);
 
-    public async Task<S3ObjectStore> CreateAsync(StorageRole role, bool exportBucket = false, CancellationToken cancellationToken = default)
+    /// <summary>The backup store of one identity: the S3 backup bucket, or the vault as the matching vault role.</summary>
+    public async Task<IObjectStore> CreateAsync(StorageRole role, CancellationToken cancellationToken = default)
+    {
+        var current = await SettingsAsync(cancellationToken).ConfigureAwait(false)
+                      ?? throw new InvalidOperationException("Object storage is not configured yet (Settings → Storage).");
+        if (current.IsVault) return await CreateVaultStoreAsync(current.Vault!, VaultSettings.RoleOf(role), cancellationToken).ConfigureAwait(false);
+        return await CreateS3Async(role, exportBucket: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The vault as one vault role, with the client certificate from the secrets store and the pinned server certificate.</summary>
+    public async Task<Vaulty.Vault.VaultObjectStore> CreateVaultStoreAsync(VaultSettings vault, string vaultRole, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(vault);
+        return new Vaulty.Vault.VaultObjectStore(await VaultConnectionAsync(vault, vaultRole, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task<Vaulty.Vault.VaultConnection> VaultConnectionAsync(VaultSettings vault, string vaultRole, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(vault);
+        using var secret = await secrets.GetAsync(VaultSettings.SecretName(vaultRole), cancellationToken).ConfigureAwait(false)
+                           ?? throw new InvalidOperationException($"The {vaultRole} certificate for the vault is missing; pair the vault again.");
+        var certificate = Vaulty.Vault.VaultClientCertificates.Import(secret.Reveal());
+        return new Vaulty.Vault.VaultConnection(new Uri(vault.Address), vault.ServerThumbprint, certificate);
+    }
+
+    /// <summary>An S3 store; the export bucket only exists on S3 storage.</summary>
+    public async Task<S3ObjectStore> CreateS3Async(StorageRole role, bool exportBucket = false, CancellationToken cancellationToken = default)
     {
         var current = await SettingsAsync(cancellationToken).ConfigureAwait(false)
                       ?? throw new InvalidOperationException("Object storage is not configured yet (Settings → Storage).");

@@ -28,6 +28,8 @@ public sealed class ReleaseTests : IDisposable
     }
 
     /// <summary>Builds the services as at a (re)start of the vault, over the same database and files.</summary>
+    private FakePool Pool { get; } = new();
+
     private (TrustedClock, AlarmService, ReleaseService, VaultMonitor, FileObjectStore, LockService) Wire()
     {
         var options = _dirs.Options();
@@ -35,7 +37,7 @@ public sealed class ReleaseTests : IDisposable
         var clock = new TrustedClock(_wall, _monotonic, _metadata);
         var alarms = new AlarmService(_metadata, clock, [_channel], options, NullLogger<AlarmService>.Instance);
         var releases = new ReleaseService(_metadata, clock, alarms);
-        var monitor = new VaultMonitor(clock, releases, alarms, _metadata, _timeServers, options, NullLogger<VaultMonitor>.Instance);
+        var monitor = new VaultMonitor(clock, releases, alarms, _metadata, _timeServers, options, Pool, NullLogger<VaultMonitor>.Instance);
         var store = new FileObjectStore(options, _metadata, new NoSealer(), clock, NullLogger<FileObjectStore>.Instance);
         return (clock, alarms, releases, monitor, store, new LockService(_metadata, clock));
     }

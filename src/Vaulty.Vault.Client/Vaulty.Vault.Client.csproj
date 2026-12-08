@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Talking to a Vaulty Vault: the messages both sides exchange, the object store adapter, the pairing protocol and the
+    HTTP client with a pinned server certificate. Used by Vaulty, the recovery tool and the vault itself (for the messages).
+  -->
+
+  <ItemGroup>
+    <ProjectReference Include="../Vaulty.Core/Vaulty.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Vaulty.Vault.Tests" />
+  </ItemGroup>
+
+</Project>

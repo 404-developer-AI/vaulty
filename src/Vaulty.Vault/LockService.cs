@@ -1,17 +1,5 @@
 namespace Vaulty.Vault;
 
-public sealed record CommitSnapshotRequest(Guid SnapshotId, DateTimeOffset RetainUntil, IReadOnlyList<string> Keys);
-
-public sealed record TouchRequest(DateTimeOffset RetainUntil, IReadOnlyList<string> Keys);
-
-public sealed record ExtendRequest(long BySeconds);
-
-public sealed record ClaimResponse(int Claimed, IReadOnlyList<string> Missing);
-
-public sealed record ExtendResponse(int Moved);
-
-public sealed record DeletableDto(IReadOnlyList<string> Keys, string? Next);
-
 /// <summary>Why a claim request is refused before it touches the database.</summary>
 public enum ClaimRefusal
 {
@@ -44,7 +32,7 @@ public sealed class LockService(MetadataStore metadata, TimeProvider clock)
         var prefix = ObjectKeys.TenantPrefix(tenant);
         foreach (var key in keys)
         {
-            if (!ObjectKeys.IsValid(key)) return ClaimRefusal.InvalidKey;
+            if (!ObjectKeys.IsValid(key) || ObjectKeys.IsPointer(key)) return ClaimRefusal.InvalidKey;
             if (!key.StartsWith(prefix, StringComparison.Ordinal)) return ClaimRefusal.OtherTenant;
         }
         return ClaimRefusal.None;

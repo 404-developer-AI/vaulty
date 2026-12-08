@@ -50,7 +50,7 @@ switch (command)
         var metadata = new MetadataStore(options.MetadataPath);
         foreach (var r in metadata.ListReleases(pendingOnly: false))
         {
-            Console.WriteLine($"#{r.Id,-5} {r.Status.ToString().ToLowerInvariant(),-9} {ReleaseDto.KindName(r.Kind),-16} tenant {r.Tenant} {r.ProtectedObject} effective {r.EffectiveAt:u}  by {r.RequestedBy}");
+            Console.WriteLine($"#{r.Id,-5} {r.Status.ToString().ToLowerInvariant(),-9} {ReleaseKinds.Name(r.Kind),-16} tenant {r.Tenant} {r.ProtectedObject} effective {r.EffectiveAt:u}  by {r.RequestedBy}");
         }
         foreach (var h in metadata.ListLegalHolds())
         {
@@ -67,11 +67,27 @@ switch (command)
         }
         return 0;
     }
+    case "pair":
+    {
+        // Shown on the console only: whoever types this code into Vaulty within 15 minutes pairs Vaulty with this vault.
+        var metadata = new MetadataStore(options.MetadataPath);
+        using var certificate = ServerCertificate.LoadOrCreate(options.ServerCertificatePath, options.ServerName, TimeProvider.System);
+        var (code, expires) = PairingService.Open(metadata, DateTimeOffset.UtcNow);
+        metadata.AddEvent(DateTimeOffset.UtcNow, AlarmService.Warning, "pairing-opened", "A pairing code was shown on the console.", alarm: true);
+        Console.WriteLine();
+        Console.WriteLine($"  Pairing code:  {code}");
+        Console.WriteLine($"  Valid until:   {expires:u} (one use, {PairingProtocol.MaxAttempts} wrong tries close it)");
+        Console.WriteLine($"  Address:       https://{options.ServerName}:{options.Port}");
+        Console.WriteLine($"  Certificate:   {CertificateThumbprint.Of(certificate)}");
+        Console.WriteLine();
+        Console.WriteLine("  In Vaulty: Settings > Storage > Pair a vault. Enter the address and this code.");
+        return 0;
+    }
     case "version":
         Console.WriteLine($"Vaulty Vault {ProductInfo.Version}");
         return 0;
     default:
-        Console.Error.WriteLine($"Unknown command '{command}'. Use serve, clients or version.");
+        Console.Error.WriteLine($"Unknown command '{command}'. Use serve, pair, clients, release-wait, clock, releases, events or version.");
         return 2;
 }
 

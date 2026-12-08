@@ -22,7 +22,7 @@ StateDirectory=vaulty/web
 StateDirectoryMode=0700
 LogsDirectory=vaulty
 RuntimeDirectory=vaulty-web
-ReadWritePaths=/var/lib/vaulty/dataprotection
+ReadWritePaths=/var/lib/vaulty/dataprotection /var/lib/vaulty/staging
 
 ProtectSystem=strict
 ProtectHome=yes

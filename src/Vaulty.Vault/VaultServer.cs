@@ -7,18 +7,14 @@ using Vaulty.Core;
 
 namespace Vaulty.Vault;
 
-/// <summary>One stored object as the API shows it.</summary>
-/// <param name="LockedUntil">The latest end date of the claims on the object; null when nothing claims it.</param>
-public sealed record ObjectDto(string Key, long Size, string Sha256, DateTimeOffset CreatedAt, DateTimeOffset? LockedUntil)
+internal static class Dto
 {
     public static ObjectDto From(VaultObject value) =>
         new(value.Key, value.Size, Convert.ToHexStringLower(value.Sha256), value.CreatedAt, value.LockedUntil);
+
+    public static ReleaseDto From(Release r) => new(r.Id, ReleaseKinds.Name(r.Kind), r.Tenant, r.ProtectedObject,
+        r.ShortenBy is { } by ? (long)by.TotalSeconds : null, r.RequestedAt, r.EffectiveAt, r.Status.ToString().ToLowerInvariant(), r.ClosedAt);
 }
-
-public sealed record ListDto(IReadOnlyList<ObjectDto> Items, string? Next);
-
-public sealed record StatusDto(string Version, long Objects, long Bytes, long Unsealed, bool Sealing, long FreeBytes, long TotalBytes,
-    DateTimeOffset TrustedTime, DateTimeOffset SystemTime, string? ClockSuspicion, int PendingReleases, int LegalHolds, bool AlarmChannel);
 
 /// <summary>
 /// The HTTP surface of a vault. HTTPS only (TLS 1.3), a client certificate on every request, and an operation per
@@ -28,6 +24,7 @@ public static class VaultServer
 {
     public const string Sha256Header = "X-Vaulty-Sha256";
     public const string LockedUntilHeader = "X-Vaulty-Locked-Until";
+    public const string ReplaceHeader = "X-Vaulty-Replace";
     public const int DefaultListLimit = 1000;
     public const int MaxListLimit = 10000;
 
@@ -70,6 +67,8 @@ public static class VaultServer
         builder.Services.AddSingleton(_ => new MetadataStore(options.MetadataPath));
         builder.Services.AddSingleton<FileObjectStore>();
         builder.Services.AddSingleton<LockService>();
+        builder.Services.AddSingleton<PairingService>();
+        builder.Services.AddSingleton<IPoolInspector, ZpoolInspector>();
         builder.WebHost.ConfigureKestrel(kestrel =>
         {
             kestrel.AddServerHeader = false;
@@ -100,13 +99,21 @@ public static class VaultServer
             await next(context).ConfigureAwait(false);
         });
         app.UseMiddleware<ClientAuthentication>();
-        MapEndpoints(app, options);
+        MapEndpoints(app, options, serverCertificate);
         return app;
     }
 
-    private static void MapEndpoints(WebApplication app, VaultOptions options)
+    private static void MapEndpoints(WebApplication app, VaultOptions options, X509Certificate2 serverCertificate)
     {
         var v1 = app.MapGroup("/v1");
+
+        // Pairing is the one exchange before the vault knows the client: it proves itself with the code instead (PairingService).
+        v1.MapGet("/pair", () => Results.Ok(new { vault = true }));
+        v1.MapPost("/pair", (PairRequest request, HttpContext http, PairingService pairing) =>
+        {
+            var (outcome, response) = pairing.Pair(request, serverCertificate, http.Connection.RemoteIpAddress?.ToString() ?? "unknown");
+            return outcome == PairOutcome.Paired ? Results.Ok(response) : Results.StatusCode(StatusCodes.Status403Forbidden);
+        });
 
         v1.MapPut("/objects/{**key}", async (string key, HttpRequest request, FileObjectStore store, CancellationToken ct) =>
         {
@@ -116,14 +123,16 @@ public static class VaultServer
             {
                 if (!TryParseSha256(header.ToString(), out expected)) return Results.BadRequest("Invalid SHA-256 header.");
             }
-            var result = await store.PutAsync(key, request.Body, expected, ct).ConfigureAwait(false);
+            var replace = request.Headers.TryGetValue(ReplaceHeader, out var mode) && mode.ToString() == "pointer";
+            var result = await store.PutAsync(key, request.Body, expected, ct, replacePointer: replace).ConfigureAwait(false);
             return result.Refusal switch
             {
-                PutRefusal.None => Results.Created((string?)null, ObjectDto.From(result.Object!)),
+                PutRefusal.None => Results.Created((string?)null, Dto.From(result.Object!)),
                 PutRefusal.InvalidKey => Results.BadRequest("Invalid object key."),
                 PutRefusal.AlreadyExists => Results.Conflict("The object already exists."),
                 PutRefusal.TooLarge => Results.StatusCode(StatusCodes.Status413PayloadTooLarge),
                 PutRefusal.HashMismatch => Results.UnprocessableEntity("The content does not match the SHA-256 header."),
+                PutRefusal.NotReplaceable => Results.BadRequest("Only a pointer file of at most 256 bytes can be replaced."),
                 _ => Results.StatusCode(StatusCodes.Status500InternalServerError),
             };
         }).AddEndpointFilter(new RequireOperation(VaultOperation.Put));
@@ -154,7 +163,7 @@ public static class VaultServer
             if (!ObjectKeys.IsValidPrefix(prefix)) return Results.BadRequest("Invalid prefix.");
             var take = Math.Clamp(limit ?? DefaultListLimit, 1, MaxListLimit);
             var items = store.List(prefix, after, take + 1);
-            var page = items.Take(take).Select(ObjectDto.From).ToList();
+            var page = items.Take(take).Select(Dto.From).ToList();
             return Results.Ok(new ListDto(page, items.Count > take ? page[^1].Key : null));
         }).AddEndpointFilter(new RequireOperation(VaultOperation.List));
 
@@ -200,17 +209,23 @@ public static class VaultServer
                 : Results.BadRequest("An end date can only move later."))
             .AddEndpointFilter(new RequireOperation(VaultOperation.Extend));
 
-        v1.MapGet("/status", (MetadataStore metadata, IObjectSealer sealer, TrustedClock clock, AlarmService alarms) =>
+        v1.MapGet("/status", async (MetadataStore metadata, IObjectSealer sealer, TrustedClock clock, AlarmService alarms, IPoolInspector pools,
+            CancellationToken ct) =>
         {
             var (objects, bytes, unsealed) = metadata.Totals();
             var drive = new DriveInfo(Path.GetFullPath(options.DataRoot));
+            var pool = await pools.InspectAsync(ct).ConfigureAwait(false);
             return Results.Ok(new StatusDto(ProductInfo.Version, objects, bytes, unsealed, sealer.Enabled, drive.AvailableFreeSpace, drive.TotalSize,
                 clock.GetUtcNow(), clock.SystemNow, clock.Suspicion, metadata.ListReleases(pendingOnly: true).Count,
-                metadata.ListLegalHolds().Count, alarms.HasChannel));
+                metadata.ListLegalHolds().Count, alarms.HasChannel, pool));
         }).AddEndpointFilter(new RequireOperation(VaultOperation.Status));
 
+        v1.MapGet("/events", (int? limit, MetadataStore metadata) =>
+            Results.Ok(metadata.Events(Math.Clamp(limit ?? 50, 1, 500)).Select(e => new EventDto(e.Id, e.At, e.Severity, e.Kind, e.Message, e.Alarm, e.SentAt))))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.Status));
+
         v1.MapGet("/releases", (MetadataStore metadata) =>
-            Results.Ok(metadata.ListReleases(pendingOnly: false).Select(ReleaseDto.From)))
+            Results.Ok(metadata.ListReleases(pendingOnly: false).Select(Dto.From)))
             .AddEndpointFilter(new RequireOperation(VaultOperation.Status));
 
         v1.MapPost("/releases", (ReleaseRequest request, HttpContext http, ReleaseService releases) =>
@@ -218,21 +233,21 @@ public static class VaultServer
             var (refusal, release, created) = releases.Request(request, ClientName(http));
             return refusal switch
             {
-                ReleaseRefusal.None when created => Results.Created((string?)null, ReleaseDto.From(release!)),
-                ReleaseRefusal.None => Results.Ok(ReleaseDto.From(release!)),
+                ReleaseRefusal.None when created => Results.Created((string?)null, Dto.From(release!)),
+                ReleaseRefusal.None => Results.Ok(Dto.From(release!)),
                 ReleaseRefusal.LegalHold => Results.Conflict("A legal hold covers this release."),
                 _ => Results.BadRequest("Invalid release."),
             };
         }).AddEndpointFilter(new RequireOperation(VaultOperation.RequestRelease));
 
         v1.MapDelete("/releases/{id:long}", (long id, HttpContext http, ReleaseService releases) =>
-            releases.Cancel(id, ClientName(http)) is { } cancelled ? Results.Ok(ReleaseDto.From(cancelled)) : Results.NotFound())
+            releases.Cancel(id, ClientName(http)) is { } cancelled ? Results.Ok(Dto.From(cancelled)) : Results.NotFound())
             .AddEndpointFilter(new RequireOperation(VaultOperation.CancelRelease));
 
         v1.MapPost("/legal-holds", (LegalHoldRequest request, HttpContext http, ReleaseService releases) =>
             request.TenantId == Guid.Empty
                 ? Results.BadRequest("A tenant is required.")
-                : Results.Ok(releases.PlaceHold(request, ClientName(http)).Select(ReleaseDto.From)))
+                : Results.Ok(releases.PlaceHold(request, ClientName(http)).Select(Dto.From)))
             .AddEndpointFilter(new RequireOperation(VaultOperation.LegalHold));
 
         v1.MapPost("/legal-holds/lift", (LegalHoldRequest request, HttpContext http, ReleaseService releases) =>

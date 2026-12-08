@@ -91,14 +91,17 @@ internal static class SyntheticCorpus
     }
 }
 
-public class RoundtripTests(ITestOutputHelper output)
+public abstract class RoundtripScenarios(ITestOutputHelper output)
 {
+    protected abstract Task<IStoreUnderTest> CreateStoreAsync();
+
     [Fact]
     public async Task Ten_thousand_items_round_trip_byte_identical()
     {
         var count = int.TryParse(Environment.GetEnvironmentVariable("VAULTY_ROUNDTRIP_ITEMS"), out var n) ? n : 10_000;
         var items = SyntheticCorpus.Create(count, seed: 20261109);
-        var store = new InMemoryObjectStore();
+        await using var sut = await CreateStoreAsync();
+        var store = sut.Store;
         using var keys = TestKeys.Random();
         var index = new InMemoryChunkIndex();
         var writer = Writers.Create(store, keys, index, packSize: 32 * 1024 * 1024);
@@ -138,7 +141,7 @@ public class RoundtripTests(ITestOutputHelper output)
         var stats = writer.Statistics;
         var dedup = stats.BytesIn / (double)stats.BytesNew;
         var compression = stats.BytesNew / (double)stats.BytesStored;
-        output.WriteLine($"items={items.Count} bytesIn={stats.BytesIn} unique={stats.BytesNew} stored={store.TotalBytes} " +
+        output.WriteLine($"items={items.Count} bytesIn={stats.BytesIn} unique={stats.BytesNew} stored={stats.BytesStored} " +
                          $"packs={stats.PacksWritten} chunks={stats.ChunksIn} dedupChunks={stats.ChunksDeduplicated}");
         output.WriteLine($"dedup ratio={dedup:F3} compression ratio={compression:F3} " +
                          $"write={stats.BytesIn / 1048576.0 / writeTime.Elapsed.TotalSeconds:F1} MB/s " +
@@ -150,7 +153,8 @@ public class RoundtripTests(ITestOutputHelper output)
     public async Task The_index_rebuilt_from_object_storage_restores_without_a_database()
     {
         var items = SyntheticCorpus.Create(300, seed: 5, maxFile: 4 * 1024 * 1024);
-        var store = new InMemoryObjectStore();
+        await using var sut = await CreateStoreAsync();
+        var store = sut.Store;
         using var keys = TestKeys.Random();
         var writer = Writers.Create(store, keys, new InMemoryChunkIndex(), packSize: 512 * 1024);
         var objectId = Guid.NewGuid();
@@ -179,17 +183,23 @@ public class RoundtripTests(ITestOutputHelper output)
     [Fact]
     public async Task A_flipped_bit_in_a_pack_is_detected_on_read_and_on_verification()
     {
-        var store = new InMemoryObjectStore();
+        await using var sut = await CreateStoreAsync();
+        var store = sut.Store;
         using var keys = TestKeys.Random();
         var index = new InMemoryChunkIndex();
         var writer = Writers.Create(store, keys, index);
         var content = await writer.WriteAsync(new SyntheticStream(3, 3 * 1024 * 1024));
         await writer.FlushAsync();
         var packKey = RepositoryLayout.Pack(keys.TenantId, writer.PacksWritten[0]);
-        store.CorruptBit(packKey, PackFormat.HeaderSize + ChunkCodec.HeaderSize + 100);
+        await sut.CorruptBitAsync(packKey, PackFormat.HeaderSize + ChunkCodec.HeaderSize + 100);
 
         var reader = new RepositoryReader(store, keys, index);
         await Assert.ThrowsAnyAsync<IntegrityException>(() => reader.ReadContentAsync(content, new HashingStream()));
         await Assert.ThrowsAnyAsync<IntegrityException>(() => reader.VerifyPackAsync(writer.PacksWritten[0]));
     }
+}
+
+public class RoundtripTests(ITestOutputHelper output) : RoundtripScenarios(output)
+{
+    protected override Task<IStoreUnderTest> CreateStoreAsync() => Task.FromResult<IStoreUnderTest>(new InMemoryStoreUnderTest());
 }

@@ -4,6 +4,7 @@
 @using Vaulty.Infrastructure.Storage
 @inject PlatformSettings Settings
 @inject StorageSetupAssistant Assistant
+@inject VaultSetup Vaults
 @inject ISecretStore Secrets
 @inject NavigationManager Navigation
 @inject TimeProvider Clock
@@ -35,7 +36,140 @@
     <Notice Tone="warning" Title="No storage configured yet">Backups cannot be planned until storage is set up. Use the setup assistant below; it creates the buckets with Object Lock and the identities in a few seconds.</Notice>
 }
 
-@if (_settings is { } current)
+@if (_settings is { IsVault: true } paired)
+{
+    <Section Title="Current configuration">
+        <MudSimpleTable Dense="true" Elevation="0">
+            <tbody>
+                <tr><td>Storage</td><td>Vaulty Vault @paired.Vault!.ServerName (immutable: add-only objects, kept by retention claims)</td></tr>
+                <tr><td>Address</td><td>@paired.Vault.Address</td></tr>
+                <tr><td>Vault certificate</td><td><code>@paired.Vault.ServerThumbprint</code></td></tr>
+                <tr><td>Paired</td><td>@paired.Vault.PairedAt.ToString("d MMM yyyy, HH:mm", System.Globalization.CultureInfo.InvariantCulture) UTC</td></tr>
+                <tr><td>Key protection</td><td>Software key wrapper</td></tr>
+                @foreach (var (role, thumbprint) in paired.Vault.Certificates)
+                {
+                    <tr><td>@VaultRoleLabel(role)</td><td><code>@thumbprint[..16]…</code></td></tr>
+                }
+            </tbody>
+        </MudSimpleTable>
+        <div class="mt-3">
+            @if (paired.Ready)
+            {
+                <span class="vy-status succeeded">Connection test passed @paired.LastTest!.TestedAt.ToString("d MMM yyyy, HH:mm", System.Globalization.CultureInfo.InvariantCulture) UTC</span>
+            }
+            else
+            {
+                <span class="vy-status failed">Backups cannot be planned until every check passes</span>
+            }
+            <MudButton Class="ml-2" Variant="Variant.Outlined" Disabled="_busy" OnClick="TestAsync">Test the connection</MudButton>
+        </div>
+        @if (paired.LastTest is { } vaultTest)
+        {
+            <MudSimpleTable Dense="true" Elevation="0" Class="mt-3">
+                <thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead>
+                <tbody>
+                    @foreach (var check in vaultTest.Checks)
+                    {
+                        <tr>
+                            <td>@check.Name</td>
+                            <td><span class="vy-status @(check.Passed ? "succeeded" : "failed")">@(check.Passed ? "Passed" : "Failed")</span></td>
+                            <td>@check.Detail</td>
+                        </tr>
+                    }
+                </tbody>
+            </MudSimpleTable>
+        }
+    </Section>
+    <Section Title="Vault status">
+        @if (_overviewError is { } error)
+        {
+            <Notice Tone="error" Title="The vault does not answer">@error</Notice>
+        }
+        else if (_overview is { } o)
+        {
+            var st = o.Status;
+            var usedPercent = st.TotalBytes > 0 ? 100.0 * (st.TotalBytes - st.FreeBytes) / st.TotalBytes : 0;
+            <MudSimpleTable Dense="true" Elevation="0">
+                <tbody>
+                    <tr><td>Capacity</td><td>@Size(st.TotalBytes - st.FreeBytes) of @Size(st.TotalBytes) used (@usedPercent.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)%), @Size(st.FreeBytes) free
+                        @if (usedPercent >= 80) { <span class="vy-status @(usedPercent >= 90 ? "failed" : "partial") ml-2">Plan more storage</span> }</td></tr>
+                    <tr><td>Backup data</td><td>@st.Objects.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) objects, @Size(st.Bytes)</td></tr>
+                    <tr><td>Pool</td><td>
+                        @if (st.Pool is { } pool)
+                        {
+                            <span class="vy-status @(pool.Health == "ONLINE" ? "succeeded" : "failed")">@pool.Health</span>
+                            <span class="ml-2">@pool.Name, @Size(pool.AllocatedBytes) of @Size(pool.SizeBytes) allocated</span>
+                        }
+                        else
+                        {
+                            <span class="vy-status neutral">No pool reported</span>
+                        }
+                    </td></tr>
+                    <tr><td>Immutable flag</td><td>
+                        @if (!st.Sealing) { <span class="vy-status failed">Off: objects are not sealed</span> }
+                        else if (st.Unsealed > 0) { <span class="vy-status partial">@st.Unsealed object(s) waiting to be sealed</span> }
+                        else { <span class="vy-status succeeded">Every object sealed</span> }
+                    </td></tr>
+                    <tr><td>Clock</td><td>
+                        @if (st.ClockSuspicion is { } suspicion) { <span class="vy-status failed">Not trusted</span> <span class="ml-2">@suspicion</span> }
+                        else { <span class="vy-status succeeded">Trusted</span> <span class="ml-2">@st.TrustedTime.ToString("u", System.Globalization.CultureInfo.InvariantCulture)</span> }
+                    </td></tr>
+                    <tr><td>Releases waiting</td><td>@st.PendingReleases</td></tr>
+                    <tr><td>Legal holds</td><td>@st.LegalHolds</td></tr>
+                    <tr><td>Own alarm channel</td><td>
+                        @if (st.AlarmChannel) { <span class="vy-status succeeded">Configured</span> }
+                        else { <span class="vy-status failed">None: the vault cannot warn anyone itself</span> }
+                    </td></tr>
+                    <tr><td>Vault version</td><td>@st.Version</td></tr>
+                </tbody>
+            </MudSimpleTable>
+            <h3 class="mt-4 mb-2">Recent vault events</h3>
+            @if (o.Events.Count == 0)
+            {
+                <p class="vy-muted">No events yet.</p>
+            }
+            else
+            {
+                <MudSimpleTable Dense="true" Elevation="0">
+                    <thead><tr><th>When (UTC)</th><th>Severity</th><th>Event</th><th>Message</th><th>Alarm</th></tr></thead>
+                    <tbody>
+                        @foreach (var e in o.Events)
+                        {
+                            <tr>
+                                <td>@e.At.ToString("d MMM, HH:mm", System.Globalization.CultureInfo.InvariantCulture)</td>
+                                <td><span class="vy-status @(e.Severity == "critical" ? "failed" : e.Severity == "warning" ? "partial" : "neutral")">@e.Severity</span></td>
+                                <td>@e.Kind</td>
+                                <td>@e.Message</td>
+                                <td>@(e.Alarm ? e.SentAt is null ? "Not sent yet" : "Sent" : "Log only")</td>
+                            </tr>
+                        }
+                    </tbody>
+                </MudSimpleTable>
+            }
+            <MudButton Class="mt-2" Variant="Variant.Text" Disabled="_busy" OnClick="LoadOverviewAsync">Refresh</MudButton>
+        }
+        else
+        {
+            <p class="vy-muted">Reading the vault status…</p>
+        }
+    </Section>
+    <Section Title="Recovery certificate">
+        <p class="vy-muted">
+            The recovery tool reads backup data straight from the vault when this host is gone. It needs this certificate (read only: it can
+            read, list and nothing else), the vault address and certificate above, and the master key's recovery copy. Download it once, protect it
+            with a password, and keep it with the master key's recovery copy, offline.
+        </p>
+        <form method="post" action="@Vaulty.Web.Account.VaultEndpoints.RecoveryCertificatePath" data-enhance="false" style="max-width: 420px">
+            <AntiforgeryToken />
+            <div class="vy-field">
+                <label for="recovery-password">Password for the file</label>
+                <input id="recovery-password" type="password" name="password" minlength="12" required autocomplete="new-password" />
+            </div>
+            <button class="vy-button secondary" type="submit">Download the recovery certificate</button>
+        </form>
+    </Section>
+}
+else if (_settings is { } current)
 {
     <Section Title="Current configuration">
         <MudSimpleTable Dense="true" Elevation="0">
@@ -83,6 +217,25 @@
     </Section>
 }
 <MudTabs Elevation="0" Outlined="true" Rounded="true" Class="mb-4 vy-section" ApplyEffectsToContainer="false">
+    <MudTabPanel Text="Pair a vault">
+        <div class="pa-4">
+            <p class="vy-muted">
+                Store backups on your own Vaulty Vault. On the vault console, run <code>vaulty-vault pair</code>: it shows a one-time code that is valid for
+                15 minutes. Enter the vault's address and that code here. Vaulty and the vault prove to each other that they know the code, exchange
+                one certificate per role, and Vaulty tests every role. With a wrong or expired code nothing is paired or stored.
+            </p>
+            @if (_settings is { IsVault: false })
+            {
+                <Notice Tone="warning" Title="This replaces the current storage">Backups already stored in the current buckets are not moved to the vault and can no longer be restored from Vaulty after the switch.</Notice>
+                <MudCheckBox T="bool" @bind-Value="_replaceConfirmed" Label="I understand: switch this installation to the vault" Class="mb-2" />
+            }
+            <MudGrid Spacing="2">
+                <MudItem xs="12" md="6"><MudTextField @bind-Value="_vaultAddress" Label="Vault address" HelperText="For example vault.example.com:8475" /></MudItem>
+                <MudItem xs="12" md="6"><MudTextField @bind-Value="_pairingCode" Label="Pairing code" HelperText="As shown on the vault console: XXXX-XXXX-XXXX-XXXX" /></MudItem>
+            </MudGrid>
+            <MudButton Class="mt-3" Variant="Variant.Filled" Color="Color.Primary" Disabled="@(_busy || (_settings is { IsVault: false } && !_replaceConfirmed))" OnClick="PairAsync">Pair</MudButton>
+        </div>
+    </MudTabPanel>
     <MudTabPanel Text="Setup assistant">
         <div class="pa-4">
             <p class="vy-muted">
@@ -147,7 +300,7 @@
             <MudButton Class="mt-3" Variant="Variant.Filled" Color="Color.Primary" Disabled="_busy" OnClick="SaveManualAsync">Save</MudButton>
         </div>
     </MudTabPanel>
-    <MudTabPanel Text="Rotate a key">
+    <MudTabPanel Text="Rotate a key" Disabled="@(_settings is { IsVault: true })">
         <div class="pa-4">
             <p class="vy-muted">Creates a new key for one identity with the administrative key, stores it, and deletes the old one. Test the connection afterwards.</p>
             <MudGrid Spacing="2">
@@ -184,10 +337,71 @@
     private bool _busy;
     private bool _objectLock = true;
     private string _actor = "user";
+    private string? _vaultAddress;
+    private string? _pairingCode;
+    private bool _replaceConfirmed;
+    private VaultOverview? _overview;
+    private string? _overviewError;
 
-    private string Lede => _settings is { ObjectLock: false }
+    private string Lede => _settings is { IsVault: true }
+        ? "Backups are stored on your own Vaulty Vault: objects are written once and never changed, the vault keeps every object for as long as a snapshot that uses it is retained, and releasing data sooner takes a waiting period that the vault enforces and announces through its own alarm channel."
+        : _settings is { ObjectLock: false }
         ? "Backups are stored in the EU in deletable storage: the backup bucket has no Object Lock, so an administrator can delete backup data under Backup data. Keys are encrypted with the software key wrapper (the key encryption key is derived from this server's master key)."
         : "Backups are stored immutably in the EU: every object is locked until its retention ends, and nobody, including Vaulty and the storage provider, can delete it earlier. Keys are encrypted with the software key wrapper (the key encryption key is derived from this server's master key).";
+
+    private static string VaultRoleLabel(string role) => role switch
+    {
+        "worker" => "Workers",
+        "reader" => "Restore and API",
+        "gc" => "Garbage collection",
+        "admin" => "Administration (releases, legal holds)",
+        _ => "Recovery tool",
+    };
+
+    private static string Size(long bytes) => bytes switch
+    {
+        >= 1L << 40 => $"{bytes / (double)(1L << 40):0.0} TiB",
+        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.0} GiB",
+        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MiB",
+        _ => $"{bytes / 1024.0:0.0} KiB",
+    };
+
+    private async Task LoadOverviewAsync()
+    {
+        if (_settings is not { IsVault: true } current) return;
+        try
+        {
+            _overview = await Vaults.OverviewAsync(current);
+            _overviewError = null;
+        }
+        catch (Exception ex) when (ex is ObjectStoreException or HttpRequestException or InvalidOperationException or TaskCanceledException
+                                       or System.Security.Cryptography.CryptographicException)
+        {
+            _overviewError = $"Vaulty cannot read the vault's status: {ex.Message}";
+        }
+    }
+
+    private async Task PairAsync()
+    {
+        if (!await ConfirmedAsync()) return;
+        _busy = true;
+        try
+        {
+            _settings = await Vaults.PairAsync(_vaultAddress, _pairingCode, _actor);
+            Snackbar.Add(_settings.Ready ? "Paired, and every role passed the connection test." : "Paired, but not every check passed. See the results below.",
+                _settings.Ready ? Severity.Success : Severity.Warning);
+            await LoadOverviewAsync();
+        }
+        catch (StorageSetupException ex)
+        {
+            Snackbar.Add(ex.Message, Severity.Error);
+        }
+        finally
+        {
+            _pairingCode = null;
+            _busy = false;
+        }
+    }
 
     private static string RoleLabel(StorageRole role) => role switch
     {
@@ -201,6 +415,9 @@
         _actor = $"user:{VaultyWebSetup.UserId((await AuthenticationState).User)}";
         _settings = await Settings.GetAsync<StorageSettings>(StorageSettings.SettingKey);
         if (_settings is not null) (_region, _objectLock) = (_settings.Region, _settings.ObjectLock);
+        if (_settings is { IsVault: true } && string.IsNullOrEmpty(_settings.Region)) _region = "eu-central-1";
+        _vaultAddress = _settings?.Vault?.Address;
+        await LoadOverviewAsync();
     }
 
     private async Task<bool> ConfirmedAsync()
@@ -293,6 +510,24 @@
     {
         if (_settings is null) return;
         _busy = true;
+        if (_settings.IsVault)
+        {
+            try
+            {
+                _settings = _settings with { LastTest = await Vaults.TestAsync(_settings) };
+                await Settings.SetAsync(StorageSettings.SettingKey, _settings, _actor);
+                await LoadOverviewAsync();
+            }
+            catch (StorageSetupException ex)
+            {
+                Snackbar.Add(ex.Message, Severity.Error);
+            }
+            finally
+            {
+                _busy = false;
+            }
+            return;
+        }
         try
         {
             using var inspector = await S3StorageInspector.CreateAsync(_settings, Secrets, Clock);

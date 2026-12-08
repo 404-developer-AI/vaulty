@@ -69,3 +69,19 @@ public sealed class ObjectStoreAccessDeniedException(string key, string operatio
     public string Key { get; } = key;
     public string Operation { get; } = operation;
 }
+
+/// <summary>
+/// A store that does not lock objects on write but keeps them for as long as the snapshots that use them are retained
+/// (a vault). After the snapshot root is written, the writer reports every object the snapshot needs and until when;
+/// objects nobody claims are not kept. Stores with Object Lock on every write do not implement this.
+/// </summary>
+public interface IRetentionClaims
+{
+    /// <summary>
+    /// Claims <paramref name="keys"/> for the protected object until <paramref name="retainUntil"/> and records the
+    /// snapshot. Claims only move later. Throws <see cref="ObjectStoreException"/> when an object is missing from the
+    /// store; then nothing of this call is recorded and the snapshot must not be committed.
+    /// </summary>
+    Task ClaimSnapshotAsync(Guid tenantId, Guid protectedObjectId, Guid snapshotId, DateTimeOffset retainUntil, IReadOnlyCollection<string> keys,
+        CancellationToken cancellationToken = default);
+}

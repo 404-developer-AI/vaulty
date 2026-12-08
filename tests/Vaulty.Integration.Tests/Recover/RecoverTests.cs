@@ -17,7 +17,7 @@ namespace Vaulty.Integration.Tests.Recover;
 /// </summary>
 public sealed class RecoverTests(TemporalFixture fixture, ITestOutputHelper output) : IClassFixture<TemporalFixture>
 {
-    private static async Task<Dictionary<string, string>> ZipAsync(InMemoryObjectStore store)
+    internal static async Task<Dictionary<string, string>> ZipAsync(InMemoryObjectStore store)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         await using var stream = await store.GetAsync(Assert.Single(store.Keys));
@@ -33,13 +33,13 @@ public sealed class RecoverTests(TemporalFixture fixture, ITestOutputHelper outp
         return result;
     }
 
-    private static Dictionary<string, string> Files(string directory) =>
+    internal static Dictionary<string, string> Files(string directory) =>
         Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
             .Where(f => Path.GetFileName(f) != "manifest.json")
             .ToDictionary(f => Path.GetRelativePath(directory, f).Replace(Path.DirectorySeparatorChar, '/'), f => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(f))),
                 StringComparer.Ordinal);
 
-    private static async Task<string[]> FoldersAsync(BackupHarness harness, Guid objectId)
+    internal static async Task<string[]> FoldersAsync(BackupHarness harness, Guid objectId)
     {
         await using var session = await Vaulty.Infrastructure.Database.OrganizationSession.BeginAsync(harness.DataSource, harness.Org);
         return (await session.Connection.QueryAsync<string>(
@@ -168,7 +168,13 @@ public sealed class RecoverTests(TemporalFixture fixture, ITestOutputHelper outp
         Assert.Equal(1, await RecoverCommand.RunAsync(["--tenant", Guid.NewGuid().ToString()], output, error, _ => null));
         Assert.Contains("--out is required", error.ToString(), StringComparison.Ordinal);
         Assert.Equal(1, await RecoverCommand.RunAsync(["--tenant", Guid.NewGuid().ToString(), "--out", "x", "--store-dir", "y", "--bucket", "b"], output, error, _ => null));
-        Assert.Contains("not both", error.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Use one source", error.ToString(), StringComparison.Ordinal);
+        Assert.Equal(1, await RecoverCommand.RunAsync(["--tenant", Guid.NewGuid().ToString(), "--out", "x", "--store-dir", "y", "--vault", "v:8475"], output, error, _ => null));
+        Assert.Equal(1, await RecoverCommand.RunAsync(["--tenant", Guid.NewGuid().ToString(), "--out", "x", "--vault", "v:8475"], output, error, _ => null));
+        Assert.Contains("--vault, --vault-thumbprint and --vault-certificate", error.ToString(), StringComparison.Ordinal);
+        Assert.Equal(1, await RecoverCommand.RunAsync(["--tenant", Guid.NewGuid().ToString(), "--out", "x", "--vault", "v:8475", "--vault-thumbprint", "abc",
+            "--vault-certificate", "c.p12"], output, error, _ => null));
+        Assert.Contains("64-character SHA-256", error.ToString(), StringComparison.Ordinal);
         Assert.Throws<NotSupportedException>(() => new DirectoryObjectStore(Path.GetTempPath()).DeleteAsync("tenants/x").GetAwaiter().GetResult());
     }
 }
