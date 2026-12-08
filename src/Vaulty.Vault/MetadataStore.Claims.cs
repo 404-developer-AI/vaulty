@@ -178,6 +178,24 @@ public sealed partial class MetadataStore
             var value = command.ExecuteScalar();
             lockedUntil = value is long l ? l : null;
         }
+        var segments = key.Split('/');
+        var tenant = segments.Length > 1 && segments[0] == "tenants" ? segments[1] : "";
+        using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = $"SELECT ({HeldSql}), ({TenantReleasedSql})";
+            command.Parameters.AddWithValue("$key", key);
+            command.Parameters.AddWithValue("$tenant", tenant);
+            using var reader = command.ExecuteReader();
+            reader.Read();
+            // A legal hold overrules everything; a released tenant may go entirely, whatever its claims say.
+            if (reader.GetInt64(0) == 1) return new DeleteDecision(DeleteOutcome.Locked, null);
+            if (reader.GetInt64(1) == 1)
+            {
+                reader.Close();
+                return MarkDeleting(connection, transaction, key);
+            }
+        }
         var nowMs = now.ToUnixTimeMilliseconds();
         DeleteDecision? locked = lockedUntil switch
         {
@@ -187,8 +205,21 @@ public sealed partial class MetadataStore
                 new DeleteDecision(DeleteOutcome.Locked, DateTimeOffset.FromUnixTimeMilliseconds(createdMs) + unclaimedGrace),
             _ => null,
         };
-        if (locked is not null) return locked;
+        return locked ?? MarkDeleting(connection, transaction, key);
+    }
 
+    /// <summary>Held: a hold on the key's tenant, or on a protected object that claims the key (even an ended claim).</summary>
+    private const string HeldSql = """
+        EXISTS (SELECT 1 FROM legal_holds h WHERE h.tenant = $tenant AND h.protected_object = '')
+        OR EXISTS (SELECT 1 FROM claims c JOIN legal_holds h ON h.tenant = c.tenant AND h.protected_object = c.protected_object
+                   WHERE c.key = $key)
+        """;
+
+    private const string TenantReleasedSql =
+        "EXISTS (SELECT 1 FROM releases r WHERE r.kind = 'tenant' AND r.status = 'applied' AND r.tenant = $tenant)";
+
+    private static DeleteDecision MarkDeleting(SqliteConnection connection, SqliteTransaction transaction, string key)
+    {
         foreach (var sql in new[] { "DELETE FROM claims WHERE key = $key", "UPDATE objects SET deleting = 1 WHERE key = $key" })
         {
             using var command = connection.CreateCommand();
@@ -233,7 +264,12 @@ public sealed partial class MetadataStore
             LEFT JOIN (SELECT key, max(retain_until_ms) AS until FROM claims GROUP BY key) c ON c.key = o.key
             WHERE o.key >= $prefix AND substr(o.key, 1, length($prefix)) = $prefix AND ($after IS NULL OR o.key > $after)
               AND o.deleting = 0
-              AND ((c.until IS NOT NULL AND c.until <= $now) OR (c.until IS NULL AND o.content = 1 AND o.created_ms <= $cutoff))
+              AND NOT EXISTS (SELECT 1 FROM legal_holds h WHERE h.tenant = substr(o.key, 9, 36) AND h.protected_object = '')
+              AND NOT EXISTS (SELECT 1 FROM claims hc JOIN legal_holds h ON h.tenant = hc.tenant AND h.protected_object = hc.protected_object
+                              WHERE hc.key = o.key)
+              AND ((c.until IS NOT NULL AND c.until <= $now)
+                   OR (c.until IS NULL AND o.content = 1 AND o.created_ms <= $cutoff)
+                   OR EXISTS (SELECT 1 FROM releases r WHERE r.kind = 'tenant' AND r.status = 'applied' AND r.tenant = substr(o.key, 9, 36)))
             ORDER BY o.key LIMIT $limit
             """;
         command.Parameters.AddWithValue("$prefix", prefix);

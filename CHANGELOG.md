@@ -32,6 +32,21 @@ All notable changes to this project are documented in this file. The format foll
   one transaction, so a new claim can never race a deletion; the seal helper clears the immutable flag only for an
   object the vault decided to delete, and an interrupted deletion is finished at the next start. A list of what may be
   deleted now helps garbage collection find it.
+- Releases with a waiting period on the vault: shortening a retention, taking a whole protected object out of the
+  backup and letting a tenant go only take effect after 30 days. The waiting period is a setting of the vault, changed
+  only on its console (`vaulty-vault release-wait`), never a parameter of the API. Asking again keeps the first date,
+  cancelling is always possible and starting again begins a new waiting period; a retention that ends earlier still
+  ends at its own date.
+- Legal holds on the vault, per tenant or per protected object: a hold refuses new releases, stops pending ones and
+  keeps all data it covers, also after its claims end. Lifting a hold restarts nothing.
+- A trusted clock: the vault counts elapsed time itself and follows the system clock only slowly. A jump of the system
+  clock, forwards or backwards, makes the clock untrusted; nothing is released or deleted until the time is confirmed
+  on the console (`vaulty-vault clock confirm`) or, after a restart, by at least three agreeing time servers.
+- The vault's own log and alarm channel (webhook or mail), independent of Vaulty: every release request, cancellation,
+  stop and application, legal holds, clock findings, refused certificates and deletions (at most one alarm per kind
+  per hour), disk use at 80, 85 and 90 %, and a daily status that says all is well or what needs attention. Alarms that
+  could not be sent are sent at the next attempt. Console commands `releases` and `events` show releases, holds and
+  the log.
 
 ### Changed
 

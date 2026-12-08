@@ -32,6 +32,15 @@ public sealed class VaultOptions
     /// <summary>Host name in the generated server certificate.</summary>
     public string ServerName { get; set; } = Environment.MachineName;
 
+    /// <summary>How often the vault checks its clock, applies releases and sends alarms.</summary>
+    public TimeSpan MonitorInterval { get; set; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>Independent time servers; at least three must agree to confirm the clock after a restart.</summary>
+    public string[] TimeServers { get; set; } = ["time.cloudflare.com", "time.google.com", "ntp.ubuntu.com", "pool.ntp.org"];
+
+    /// <summary>The vault's own alarm channel, independent of Vaulty.</summary>
+    public AlarmOptions Alarms { get; set; } = new();
+
     internal string TempDirectory => Path.Combine(DataRoot, ".incoming");
 
     internal string MetadataPath => Path.Combine(StateDirectory, "vault.db");

@@ -23,6 +23,9 @@ public sealed class TempVaultDirs : IDisposable
         HealthPort = healthPort,
         ServerName = "localhost",
         MaxObjectBytes = 8 * 1024 * 1024,
+        // Tests drive the monitor themselves and never ask real time servers.
+        MonitorInterval = TimeSpan.FromHours(12),
+        TimeServers = [],
     };
 
     public void Dispose()
@@ -114,14 +117,15 @@ public sealed class RunningVault : IAsyncDisposable
         HealthPort = options.HealthPort;
     }
 
-    public static async Task<RunningVault> StartAsync(IObjectSealer? sealer = null, TimeProvider? clock = null)
+    public static async Task<RunningVault> StartAsync(IObjectSealer? sealer = null, TimeProvider? clock = null,
+        IMonotonicClock? monotonic = null, IEnumerable<IAlarmChannel>? alarmChannels = null)
     {
         var dirs = new TempVaultDirs();
         var options = dirs.Options(TestCertificates.FreePort(), TestCertificates.FreePort());
         var server = Vault.ServerCertificate.LoadOrCreate(options.ServerCertificatePath, options.ServerName, TimeProvider.System);
         var logs = new CollectingLoggerProvider();
         var app = VaultServer.Build(options, server, sealer ?? new NoSealer(), clock ?? TimeProvider.System,
-            builder => builder.Logging.AddProvider(logs));
+            builder => builder.Logging.AddProvider(logs), monotonic, new FakeTimeServers(), alarmChannels ?? []);
         await app.StartAsync();
         return new RunningVault(dirs, options, server, app, logs);
     }
@@ -134,6 +138,8 @@ public sealed class RunningVault : IAsyncDisposable
         return certificate;
     }
 
+    public T Service<T>() where T : notnull => (T)_app.Services.GetService(typeof(T))!;
+
     public HttpClient Client(X509Certificate2? certificate) =>
         TestCertificates.HttpClientFor(Options.Port, certificate, CertificateThumbprint.Of(ServerCertificate));
 
@@ -144,4 +150,45 @@ public sealed class RunningVault : IAsyncDisposable
         ServerCertificate.Dispose();
         Dirs.Dispose();
     }
+}
+
+/// <summary>Elapsed time the test moves by hand; the system clock can then jump without it.</summary>
+public sealed class FakeMonotonicClock : IMonotonicClock
+{
+    public TimeSpan Elapsed { get; set; }
+}
+
+/// <summary>Time servers that answer what the test says (null: no answer).</summary>
+public sealed class FakeTimeServers : ITimeServerClient
+{
+    public Func<string, DateTimeOffset?> Answer { get; set; } = _ => null;
+
+    public Task<DateTimeOffset?> QueryAsync(string server, CancellationToken cancellationToken) => Task.FromResult(Answer(server));
+}
+
+/// <summary>Records what the vault sends over its alarm channel; can be made to fail.</summary>
+public sealed class RecordingAlarmChannel : IAlarmChannel
+{
+    public string Name => "recording";
+    public bool Fail { get; set; }
+    public ConcurrentQueue<VaultEvent> Sent { get; } = new();
+
+    public Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken)
+    {
+        if (Fail) throw new HttpRequestException("simulated failure");
+        foreach (var alarm in alarms) Sent.Enqueue(alarm);
+        return Task.CompletedTask;
+    }
+
+    public IEnumerable<string> Kinds => Sent.Select(a => a.Kind);
+}
+
+/// <summary>A system clock the test sets by hand, forwards and backwards.</summary>
+public sealed class ManualClock(DateTimeOffset start) : TimeProvider
+{
+    private DateTimeOffset _now = start;
+
+    public override DateTimeOffset GetUtcNow() => _now;
+
+    public void Advance(TimeSpan span) => _now += span;
 }

@@ -160,6 +160,8 @@ public sealed class FileObjectStore
     public async Task<DeleteDecision> DeleteAsync(string key, CancellationToken cancellationToken)
     {
         if (!ObjectKeys.IsValid(key)) return new DeleteDecision(DeleteOutcome.NotFound, null);
+        // While the clock is not trusted, nothing is deleted.
+        if (_clock is TrustedClock { IsSuspicious: true }) return new DeleteDecision(DeleteOutcome.Locked, null);
         var decision = _metadata.BeginDelete(key, _clock.GetUtcNow(), LockRules.UnclaimedGrace);
         if (decision.Outcome != DeleteOutcome.Deletable) return decision;
         await RemoveFileAsync(key, cancellationToken).ConfigureAwait(false);

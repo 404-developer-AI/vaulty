@@ -43,6 +43,8 @@ public sealed class ClientAuthentication(RequestDelegate next, MetadataStore met
         {
             logger.LogWarning("Refused {Method} {Path}: {Reason} {Thumbprint} from {Remote}",
                 context.Request.Method, context.Request.Path, refusal, thumbprint, context.Connection.RemoteIpAddress);
+            context.RequestServices.GetService<AlarmService>()?.RaiseThrottled(AlarmService.Warning, "client-refused",
+                $"Refused a {refusal} ({thumbprint[..12]}) from {context.Connection.RemoteIpAddress}.");
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
         }

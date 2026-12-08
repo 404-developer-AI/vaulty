@@ -1,0 +1,157 @@
+using System.Collections.Concurrent;
+using System.Net.Http.Json;
+using MailKit.Net.Smtp;
+using MailKit.Security;
+using MimeKit;
+
+namespace Vaulty.Vault;
+
+/// <summary>Where the vault sends its own alarms, independent of Vaulty (section <c>Vault:Alarms</c>).</summary>
+public sealed class AlarmOptions
+{
+    /// <summary>An HTTPS endpoint that receives a JSON message per batch of alarms.</summary>
+    public string? WebhookUrl { get; set; }
+
+    public string? SmtpHost { get; set; }
+    public int SmtpPort { get; set; } = 587;
+
+    /// <summary>starttls (default), ssl or none.</summary>
+    public string SmtpSecurity { get; set; } = "starttls";
+
+    public string? SmtpUserName { get; set; }
+
+    /// <summary>Read from the vault's own configuration file, which only the service can read.</summary>
+    public string? SmtpPassword { get; set; }
+
+    public string? MailFrom { get; set; }
+    public string? MailTo { get; set; }
+
+    public bool AnyChannel => !string.IsNullOrEmpty(WebhookUrl) || (!string.IsNullOrEmpty(SmtpHost) && !string.IsNullOrEmpty(MailTo));
+}
+
+/// <summary>Sends a batch of alarms; throws when it could not.</summary>
+public interface IAlarmChannel
+{
+    string Name { get; }
+
+    Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken);
+}
+
+public sealed class WebhookAlarmChannel(HttpClient http, string url) : IAlarmChannel
+{
+    public string Name => "webhook";
+
+    public async Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken)
+    {
+        var body = new
+        {
+            vault = vaultName,
+            alarms = alarms.Select(a => new { at = a.At, severity = a.Severity, kind = a.Kind, message = a.Message }),
+        };
+        using var response = await http.PostAsJsonAsync(url, body, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+    }
+}
+
+public sealed class MailAlarmChannel(AlarmOptions options) : IAlarmChannel
+{
+    public string Name => "mail";
+
+    public async Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken)
+    {
+        var worst = alarms.Any(a => a.Severity == AlarmService.Critical) ? "CRITICAL" : alarms.Any(a => a.Severity == AlarmService.Warning) ? "Warning" : "Info";
+        var message = new MimeMessage();
+        message.From.Add(MailboxAddress.Parse(options.MailFrom ?? options.MailTo!));
+        message.To.Add(MailboxAddress.Parse(options.MailTo!));
+        message.Subject = alarms.Count == 1
+            ? $"[Vaulty Vault {vaultName}] {worst}: {alarms[0].Kind}"
+            : $"[Vaulty Vault {vaultName}] {worst}: {alarms.Count} messages";
+        message.Body = new TextPart("plain")
+        {
+            Text = string.Join("\n\n", alarms.Select(a => $"{a.At:u}  {a.Severity.ToUpperInvariant()}  {a.Kind}\n{a.Message}")),
+        };
+        using var client = new SmtpClient();
+        var security = options.SmtpSecurity switch
+        {
+            "ssl" => SecureSocketOptions.SslOnConnect,
+            "none" => SecureSocketOptions.None,
+            _ => SecureSocketOptions.StartTls,
+        };
+        await client.ConnectAsync(options.SmtpHost!, options.SmtpPort, security, cancellationToken).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(options.SmtpUserName))
+        {
+            await client.AuthenticateAsync(options.SmtpUserName, options.SmtpPassword ?? "", cancellationToken).ConfigureAwait(false);
+        }
+        await client.SendAsync(message, cancellationToken).ConfigureAwait(false);
+        await client.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+    }
+}
+
+/// <summary>
+/// The vault's own log and alarms. Every event is written to the log first (the metadata database); alarms are then sent
+/// over every configured channel from that log, so an alarm that could not be sent is sent at the next attempt.
+/// Repeating alarms of one kind (refused certificates, refused deletions) are limited to one per hour; the rest is
+/// still logged.
+/// </summary>
+public sealed class AlarmService(MetadataStore metadata, TimeProvider clock, IEnumerable<IAlarmChannel> channels, VaultOptions options,
+    ILogger<AlarmService> logger)
+{
+    public const string Info = "info";
+    public const string Warning = "warning";
+    public const string Critical = "critical";
+
+    private static readonly TimeSpan ThrottleWindow = TimeSpan.FromHours(1);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastByKind = new();
+    private readonly IAlarmChannel[] _channels = channels.ToArray();
+
+    public bool HasChannel => _channels.Length > 0;
+
+    /// <summary>Logs an event and, when <paramref name="alarm"/>, queues it for the alarm channels.</summary>
+    public void Raise(string severity, string kind, string message, bool alarm = true)
+    {
+        metadata.AddEvent(clock.GetUtcNow(), severity, kind, message, alarm);
+        var level = severity switch { Critical => LogLevel.Critical, Warning => LogLevel.Warning, _ => LogLevel.Information };
+        logger.Log(level, "Vault event {Kind}: {Message}", kind, message);
+    }
+
+    /// <summary>Like <see cref="Raise"/>, but at most one alarm per kind per hour.</summary>
+    public void RaiseThrottled(string severity, string kind, string message)
+    {
+        var now = clock.GetUtcNow();
+        var alarm = true;
+        _lastByKind.AddOrUpdate(kind, now, (_, last) =>
+        {
+            if (now - last < ThrottleWindow)
+            {
+                alarm = false;
+                return last;
+            }
+            return now;
+        });
+        Raise(severity, kind, message, alarm);
+    }
+
+    /// <summary>Sends queued alarms; returns how many went out. Failures are logged and retried at the next call.</summary>
+    public async Task<int> SendPendingAsync(CancellationToken cancellationToken)
+    {
+        if (_channels.Length == 0) return 0;
+        var pending = metadata.Events(100, unsentAlarmsOnly: true);
+        if (pending.Count == 0) return 0;
+        var delivered = false;
+        foreach (var channel in _channels)
+        {
+            try
+            {
+                await channel.SendAsync(options.ServerName, pending, cancellationToken).ConfigureAwait(false);
+                delivered = true;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogError(ex, "Alarm channel {Channel} failed; {Count} alarms wait for the next attempt", channel.Name, pending.Count);
+            }
+        }
+        if (!delivered) return 0;
+        metadata.MarkEventsSent(pending.Select(p => p.Id), clock.GetUtcNow());
+        return pending.Count;
+    }
+}

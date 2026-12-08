@@ -32,6 +32,9 @@ public enum VaultOperation
     Extend,
     RequestRelease,
     CancelRelease,
+
+    /// <summary>Place or lift a legal hold. Placing stops pending releases; lifting never restarts one.</summary>
+    LegalHold,
     Delete,
 }
 
@@ -47,7 +50,7 @@ public static class VaultPermissions
         ],
         [VaultRole.Reader] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List, VaultOperation.Status],
         [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete],
-        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease],
+        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
     };
 

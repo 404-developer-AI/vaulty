@@ -17,7 +17,8 @@ public sealed record ObjectDto(string Key, long Size, string Sha256, DateTimeOff
 
 public sealed record ListDto(IReadOnlyList<ObjectDto> Items, string? Next);
 
-public sealed record StatusDto(string Version, long Objects, long Bytes, long Unsealed, bool Sealing, long FreeBytes, long TotalBytes);
+public sealed record StatusDto(string Version, long Objects, long Bytes, long Unsealed, bool Sealing, long FreeBytes, long TotalBytes,
+    DateTimeOffset TrustedTime, DateTimeOffset SystemTime, string? ClockSuspicion, int PendingReleases, int LegalHolds, bool AlarmChannel);
 
 /// <summary>
 /// The HTTP surface of a vault. HTTPS only (TLS 1.3), a client certificate on every request, and an operation per
@@ -30,14 +31,42 @@ public static class VaultServer
     public const int DefaultListLimit = 1000;
     public const int MaxListLimit = 10000;
 
+    /// <param name="wall">The system clock (a fake one in tests).</param>
+    /// <param name="monotonic">Elapsed time that the system clock cannot move (a fake one in tests).</param>
     public static WebApplication Build(VaultOptions options, X509Certificate2 serverCertificate, IObjectSealer sealer,
-        TimeProvider? clock = null, Action<WebApplicationBuilder>? configure = null)
+        TimeProvider? wall = null, Action<WebApplicationBuilder>? configure = null, IMonotonicClock? monotonic = null,
+        ITimeServerClient? timeServers = null, IEnumerable<IAlarmChannel>? alarmChannels = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Host.UseSystemd();
         builder.Services.AddSingleton(options);
-        builder.Services.AddSingleton(clock ?? TimeProvider.System);
+        builder.Services.AddSingleton(sp => new TrustedClock(wall ?? TimeProvider.System, monotonic ?? new StopwatchMonotonicClock(),
+            sp.GetRequiredService<MetadataStore>()));
+        // Every decision uses the trusted clock, never the system clock directly.
+        builder.Services.AddSingleton<TimeProvider>(sp => sp.GetRequiredService<TrustedClock>());
         builder.Services.AddSingleton(sealer);
+        builder.Services.AddSingleton(timeServers ?? new SntpClient());
+        builder.Services.AddHttpClient();
+        if (alarmChannels is not null)
+        {
+            foreach (var channel in alarmChannels) builder.Services.AddSingleton(channel);
+        }
+        else
+        {
+            if (!string.IsNullOrEmpty(options.Alarms.WebhookUrl))
+            {
+                builder.Services.AddSingleton<IAlarmChannel>(sp =>
+                    new WebhookAlarmChannel(sp.GetRequiredService<IHttpClientFactory>().CreateClient("alarms"), options.Alarms.WebhookUrl));
+            }
+            if (!string.IsNullOrEmpty(options.Alarms.SmtpHost) && !string.IsNullOrEmpty(options.Alarms.MailTo))
+            {
+                builder.Services.AddSingleton<IAlarmChannel>(new MailAlarmChannel(options.Alarms));
+            }
+        }
+        builder.Services.AddSingleton<AlarmService>();
+        builder.Services.AddSingleton<ReleaseService>();
+        builder.Services.AddSingleton<VaultMonitor>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<VaultMonitor>());
         builder.Services.AddSingleton(_ => new MetadataStore(options.MetadataPath));
         builder.Services.AddSingleton<FileObjectStore>();
         builder.Services.AddSingleton<LockService>();
@@ -129,9 +158,14 @@ public static class VaultServer
             return Results.Ok(new ListDto(page, items.Count > take ? page[^1].Key : null));
         }).AddEndpointFilter(new RequireOperation(VaultOperation.List));
 
-        v1.MapDelete("/objects/{**key}", async (string key, FileObjectStore store, CancellationToken ct) =>
+        v1.MapDelete("/objects/{**key}", async (string key, FileObjectStore store, AlarmService alarms, CancellationToken ct) =>
         {
             var decision = await store.DeleteAsync(key, ct).ConfigureAwait(false);
+            if (decision.Outcome == DeleteOutcome.Locked)
+            {
+                alarms.RaiseThrottled(AlarmService.Warning, "delete-refused",
+                    $"A deletion of a locked object was refused ({key}{(decision.LockedUntil is { } u ? $", locked until {u:u}" : "")}).");
+            }
             return decision.Outcome switch
             {
                 DeleteOutcome.Deletable => Results.NoContent(),
@@ -166,13 +200,48 @@ public static class VaultServer
                 : Results.BadRequest("An end date can only move later."))
             .AddEndpointFilter(new RequireOperation(VaultOperation.Extend));
 
-        v1.MapGet("/status", (MetadataStore metadata, IObjectSealer sealer) =>
+        v1.MapGet("/status", (MetadataStore metadata, IObjectSealer sealer, TrustedClock clock, AlarmService alarms) =>
         {
             var (objects, bytes, unsealed) = metadata.Totals();
             var drive = new DriveInfo(Path.GetFullPath(options.DataRoot));
-            return Results.Ok(new StatusDto(ProductInfo.Version, objects, bytes, unsealed, sealer.Enabled, drive.AvailableFreeSpace, drive.TotalSize));
+            return Results.Ok(new StatusDto(ProductInfo.Version, objects, bytes, unsealed, sealer.Enabled, drive.AvailableFreeSpace, drive.TotalSize,
+                clock.GetUtcNow(), clock.SystemNow, clock.Suspicion, metadata.ListReleases(pendingOnly: true).Count,
+                metadata.ListLegalHolds().Count, alarms.HasChannel));
         }).AddEndpointFilter(new RequireOperation(VaultOperation.Status));
+
+        v1.MapGet("/releases", (MetadataStore metadata) =>
+            Results.Ok(metadata.ListReleases(pendingOnly: false).Select(ReleaseDto.From)))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.Status));
+
+        v1.MapPost("/releases", (ReleaseRequest request, HttpContext http, ReleaseService releases) =>
+        {
+            var (refusal, release, created) = releases.Request(request, ClientName(http));
+            return refusal switch
+            {
+                ReleaseRefusal.None when created => Results.Created((string?)null, ReleaseDto.From(release!)),
+                ReleaseRefusal.None => Results.Ok(ReleaseDto.From(release!)),
+                ReleaseRefusal.LegalHold => Results.Conflict("A legal hold covers this release."),
+                _ => Results.BadRequest("Invalid release."),
+            };
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.RequestRelease));
+
+        v1.MapDelete("/releases/{id:long}", (long id, HttpContext http, ReleaseService releases) =>
+            releases.Cancel(id, ClientName(http)) is { } cancelled ? Results.Ok(ReleaseDto.From(cancelled)) : Results.NotFound())
+            .AddEndpointFilter(new RequireOperation(VaultOperation.CancelRelease));
+
+        v1.MapPost("/legal-holds", (LegalHoldRequest request, HttpContext http, ReleaseService releases) =>
+            request.TenantId == Guid.Empty
+                ? Results.BadRequest("A tenant is required.")
+                : Results.Ok(releases.PlaceHold(request, ClientName(http)).Select(ReleaseDto.From)))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.LegalHold));
+
+        v1.MapPost("/legal-holds/lift", (LegalHoldRequest request, HttpContext http, ReleaseService releases) =>
+            releases.LiftHold(request, ClientName(http)) ? Results.NoContent() : Results.NotFound())
+            .AddEndpointFilter(new RequireOperation(VaultOperation.LegalHold));
     }
+
+    private static string ClientName(HttpContext http) =>
+        http.Items[ClientAuthentication.ClientItem] is VaultClient c ? $"{c.Name} ({c.Thumbprint[..12]})" : "unknown";
 
     private static IResult ClaimResult((ClaimRefusal Refusal, ClaimOutcome? Outcome) result) => result switch
     {

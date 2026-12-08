@@ -66,13 +66,57 @@ public sealed partial class MetadataStore
                     committed_ms     INTEGER NOT NULL
                 ) WITHOUT ROWID;
                 CREATE INDEX snapshots_by_object ON snapshots (protected_object);
-                PRAGMA user_version = {SchemaVersion};
+                PRAGMA user_version = 1;
+                COMMIT;
+                """);
+            version = 1;
+        }
+        if (version == 1)
+        {
+            // Version 2: releases with a waiting period, legal holds, local settings and the vault's own log.
+            Execute(connection, """
+                BEGIN;
+                CREATE TABLE releases (
+                    id               INTEGER PRIMARY KEY,
+                    kind             TEXT NOT NULL,
+                    tenant           TEXT NOT NULL,
+                    protected_object TEXT NULL,
+                    shorten_by_ms    INTEGER NULL,
+                    requested_ms     INTEGER NOT NULL,
+                    effective_ms     INTEGER NOT NULL,
+                    status           TEXT NOT NULL,
+                    closed_ms        INTEGER NULL,
+                    requested_by     TEXT NOT NULL
+                );
+                CREATE INDEX releases_pending ON releases (status, effective_ms);
+                CREATE TABLE legal_holds (
+                    tenant           TEXT NOT NULL,
+                    protected_object TEXT NOT NULL DEFAULT '',
+                    placed_ms        INTEGER NOT NULL,
+                    placed_by        TEXT NOT NULL,
+                    PRIMARY KEY (tenant, protected_object)
+                ) WITHOUT ROWID;
+                CREATE TABLE settings (
+                    name  TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE events (
+                    id       INTEGER PRIMARY KEY,
+                    at_ms    INTEGER NOT NULL,
+                    severity TEXT NOT NULL,
+                    kind     TEXT NOT NULL,
+                    message  TEXT NOT NULL,
+                    alarm    INTEGER NOT NULL,
+                    sent_ms  INTEGER NULL
+                );
+                CREATE INDEX events_unsent ON events (alarm, sent_ms);
+                PRAGMA user_version = 2;
                 COMMIT;
                 """);
         }
     }
 
-    public const int SchemaVersion = 1;
+    public const int SchemaVersion = 2;
 
     private static long Scalar(SqliteConnection connection, string sql)
     {

@@ -8,6 +8,10 @@ using Vaulty.Vault;
 //   vaulty-vault clients list                                             trusted client certificates
 //   vaulty-vault clients add --role <role> --name <name> --certificate <file>
 //   vaulty-vault clients revoke <thumbprint>
+//   vaulty-vault release-wait [<days>]                                    show or change the waiting period for releases
+//   vaulty-vault clock [confirm]                                          the trusted time; confirm the system clock
+//   vaulty-vault releases                                                 releases and legal holds
+//   vaulty-vault events [<count>]                                         the vault's own log
 //   vaulty-vault version
 // Client commands are run on the vault's console; pairing from the Vaulty portal replaces them later.
 
@@ -37,12 +41,80 @@ switch (command)
     }
     case "clients":
         return Clients(args.Skip(1).ToArray(), new MetadataStore(options.MetadataPath));
+    case "release-wait":
+        return ReleaseWait(args.Skip(1).ToArray(), new MetadataStore(options.MetadataPath));
+    case "clock":
+        return Clock(args.Skip(1).ToArray(), new MetadataStore(options.MetadataPath));
+    case "releases":
+    {
+        var metadata = new MetadataStore(options.MetadataPath);
+        foreach (var r in metadata.ListReleases(pendingOnly: false))
+        {
+            Console.WriteLine($"#{r.Id,-5} {r.Status.ToString().ToLowerInvariant(),-9} {ReleaseDto.KindName(r.Kind),-16} tenant {r.Tenant} {r.ProtectedObject} effective {r.EffectiveAt:u}  by {r.RequestedBy}");
+        }
+        foreach (var h in metadata.ListLegalHolds())
+        {
+            Console.WriteLine($"hold  tenant {h.Tenant} {h.ProtectedObject} since {h.PlacedAt:u} by {h.PlacedBy}");
+        }
+        return 0;
+    }
+    case "events":
+    {
+        var count = args.Length > 1 && int.TryParse(args[1], out var n) ? n : 50;
+        foreach (var e in new MetadataStore(options.MetadataPath).Events(count).Reverse())
+        {
+            Console.WriteLine($"{e.At:u}  {e.Severity,-8} {e.Kind,-28} {(e.Alarm ? e.SentAt is null ? "unsent" : "sent  " : "log   ")}  {e.Message}");
+        }
+        return 0;
+    }
     case "version":
         Console.WriteLine($"Vaulty Vault {ProductInfo.Version}");
         return 0;
     default:
         Console.Error.WriteLine($"Unknown command '{command}'. Use serve, clients or version.");
         return 2;
+}
+
+static int ReleaseWait(string[] args, MetadataStore metadata)
+{
+    if (args.Length == 0)
+    {
+        Console.WriteLine($"Releases wait {ReleaseService.Wait(metadata).TotalDays} days.");
+        return 0;
+    }
+    if (!int.TryParse(args[0], out var days))
+    {
+        Console.Error.WriteLine("Usage: release-wait [<days>]");
+        return 2;
+    }
+    try
+    {
+        ReleaseService.SetWait(metadata, days, TimeProvider.System.GetUtcNow());
+    }
+    catch (ArgumentOutOfRangeException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 2;
+    }
+    Console.WriteLine($"Releases requested from now on wait {days} days. Pending releases keep their date.");
+    return 0;
+}
+
+static int Clock(string[] args, MetadataStore metadata)
+{
+    var (trusted, suspicion) = TrustedClock.Recorded(metadata);
+    var system = TimeProvider.System.GetUtcNow();
+    if (args.FirstOrDefault() == "confirm")
+    {
+        Console.WriteLine($"System clock: {system:u}. The running vault accepts it as the trusted time within a minute.");
+        TrustedClock.RequestConfirmation(metadata, system);
+        metadata.AddEvent(system, AlarmService.Warning, "clock-confirm-requested", $"The time {system:u} was confirmed on the console.", alarm: true);
+        return 0;
+    }
+    Console.WriteLine($"System clock:  {system:u}");
+    Console.WriteLine($"Trusted time:  {(trusted is { } t ? t.ToString("u", System.Globalization.CultureInfo.InvariantCulture) : "not recorded yet")} (recorded every minute)");
+    Console.WriteLine(suspicion is null ? "The clock is trusted." : $"NOT TRUSTED: {suspicion}{Environment.NewLine}Check the time, then run: vaulty-vault clock confirm");
+    return 0;
 }
 
 static int Clients(string[] args, MetadataStore metadata)

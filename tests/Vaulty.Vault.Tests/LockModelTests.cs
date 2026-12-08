@@ -113,7 +113,12 @@ public sealed class LockModelTests(ITestOutputHelper output)
                 }
                 default:
                 {
-                    // Garbage collection tries everything; the decision must match the model exactly.
+                    // The list of what may go matches the model, and so does the decision for every single object.
+                    var expectedSet = created.Keys.Where(key => uses.TryGetValue(key, out var l)
+                        ? l.Max(u => u.End) <= now
+                        : ObjectKeys.IsContent(key) && created[key] + LockRules.UnclaimedGrace <= now).Order(StringComparer.Ordinal).ToList();
+                    var listed = vault.Metadata.ListDeletable("", null, 100_000, now, LockRules.UnclaimedGrace);
+                    if (!listed.SequenceEqual(expectedSet)) return false;
                     foreach (var key in created.Keys.ToList())
                     {
                         var expected = uses.TryGetValue(key, out var list)

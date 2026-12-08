@@ -21,7 +21,7 @@ public sealed class VaultServerTests
         ],
         [VaultRole.Reader] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List, VaultOperation.Status],
         [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete],
-        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease],
+        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
     };
 
@@ -55,6 +55,16 @@ public sealed class VaultServerTests
         VaultOperation.Extend => new HttpRequestMessage(HttpMethod.Post, $"{ObjectPath}/extend") { Content = JsonContent.Create(new ExtendRequest(60)) },
         // Locked (claimed above), so an allowed delete answers 409 and the object stays for the next role.
         VaultOperation.Delete => new HttpRequestMessage(HttpMethod.Delete, $"v1/objects/{Key}"),
+        VaultOperation.RequestRelease => new HttpRequestMessage(HttpMethod.Post, "v1/releases")
+        {
+            Content = JsonContent.Create(new ReleaseRequest("tenant", Guid.NewGuid(), null, null)),
+        },
+        // Unknown release and no hold: an allowed call answers 404.
+        VaultOperation.CancelRelease => new HttpRequestMessage(HttpMethod.Delete, "v1/releases/999999"),
+        VaultOperation.LegalHold => new HttpRequestMessage(HttpMethod.Post, "v1/legal-holds/lift")
+        {
+            Content = JsonContent.Create(new LegalHoldRequest(Guid.NewGuid(), null)),
+        },
         _ => throw new ArgumentOutOfRangeException(nameof(operation)),
     };
 
@@ -72,8 +82,7 @@ public sealed class VaultServerTests
             Assert.Equal(HttpStatusCode.OK, (await worker.SendAsync(Request(VaultOperation.CommitSnapshot))).StatusCode);
         }
 
-        // Release and cancel-release get their endpoints with the waiting period; every other operation is tested here.
-        var endpoints = Enum.GetValues<VaultOperation>().Except([VaultOperation.RequestRelease, VaultOperation.CancelRelease]).ToList();
+        var endpoints = Enum.GetValues<VaultOperation>();
         foreach (var role in Enum.GetValues<VaultRole>())
         {
             using var client = vault.Client(vault.AddClient(role));
@@ -81,7 +90,12 @@ public sealed class VaultServerTests
             {
                 using var response = await client.SendAsync(Request(operation));
                 var allowed = Expected[role].Contains(operation);
-                var ok = operation == VaultOperation.Delete ? response.StatusCode == HttpStatusCode.Conflict : response.IsSuccessStatusCode;
+                var ok = operation switch
+                {
+                    VaultOperation.Delete => response.StatusCode == HttpStatusCode.Conflict,
+                    VaultOperation.CancelRelease or VaultOperation.LegalHold => response.StatusCode == HttpStatusCode.NotFound,
+                    _ => response.IsSuccessStatusCode,
+                };
                 Assert.True(allowed ? ok : response.StatusCode == HttpStatusCode.Forbidden, $"{role} {operation}: {(int)response.StatusCode}");
             }
         }
@@ -90,8 +104,9 @@ public sealed class VaultServerTests
     [Fact]
     public async Task Garbage_collection_deletes_only_what_the_claims_release()
     {
-        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
-        await using var vault = await RunningVault.StartAsync(clock: clock);
+        var clock = new ManualClock(DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+        var monotonic = new FakeMonotonicClock();
+        await using var vault = await RunningVault.StartAsync(clock: clock, monotonic: monotonic);
         using var worker = vault.Client(vault.AddClient(VaultRole.Worker));
         using var gc = vault.Client(vault.AddClient(VaultRole.Gc));
         var shortKey = $"tenants/{TenantId}/packs/aa/short.pack";
@@ -109,7 +124,9 @@ public sealed class VaultServerTests
         Assert.Equal(clock.GetUtcNow().AddDays(90), DateTimeOffset.Parse(head.Headers.GetValues(VaultServer.LockedUntilHeader).Single(), System.Globalization.CultureInfo.InvariantCulture));
         Assert.Equal(HttpStatusCode.Conflict, (await gc.DeleteAsync($"v1/objects/{shortKey}")).StatusCode);
 
+        // Real time passes: the system clock and the vault's own count move together.
         clock.Advance(TimeSpan.FromDays(31));
+        monotonic.Elapsed += TimeSpan.FromDays(31);
         var deletable = (await gc.GetFromJsonAsync<DeletableDto>($"v1/deletable?prefix=tenants/{TenantId}/"))!;
         Assert.Equal([shortKey], deletable.Keys);
         Assert.Equal(HttpStatusCode.NoContent, (await gc.DeleteAsync($"v1/objects/{shortKey}")).StatusCode);
@@ -135,6 +152,53 @@ public sealed class VaultServerTests
         Assert.Equal(HttpStatusCode.Conflict, missing.StatusCode);
         Assert.Equal([missingKey], (await missing.Content.ReadFromJsonAsync<ClaimResponse>())!.Missing);
         Assert.False((await worker.SendAsync(new HttpRequestMessage(HttpMethod.Head, $"v1/objects/{Key}"))).Headers.Contains(VaultServer.LockedUntilHeader));
+    }
+
+    [Fact]
+    public async Task The_api_offers_no_way_to_a_shorter_waiting_period()
+    {
+        await using var vault = await RunningVault.StartAsync();
+        using var admin = vault.Client(vault.AddClient(VaultRole.Admin));
+        using var reader = vault.Client(vault.AddClient(VaultRole.Reader));
+        var tenant = Guid.NewGuid();
+        // Fields a client might try; the vault does not know them and ignores them.
+        var body = $$"""
+            {"kind":"tenant","tenantId":"{{tenant}}","waitDays":0,"wait":"00:00:01","effectiveAt":"2000-01-01T00:00:00Z","immediate":true}
+            """;
+
+        using var first = await admin.PostAsync("v1/releases", new StringContent(body, System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        var created = (await first.Content.ReadFromJsonAsync<ReleaseDto>())!;
+        Assert.Equal(ReleaseService.DefaultWait, created.EffectiveAt - created.RequestedAt);
+
+        using var again = await admin.PostAsync("v1/releases", new StringContent(body, System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, again.StatusCode);
+        Assert.Equal(created.EffectiveAt, (await again.Content.ReadFromJsonAsync<ReleaseDto>())!.EffectiveAt);
+
+        Assert.Equal(HttpStatusCode.OK, (await admin.DeleteAsync($"v1/releases/{created.Id}")).StatusCode);
+        using var restarted = await admin.PostAsync("v1/releases", new StringContent(body, System.Text.Encoding.UTF8, "application/json"));
+        var second = (await restarted.Content.ReadFromJsonAsync<ReleaseDto>())!;
+        Assert.True(second.EffectiveAt >= created.EffectiveAt);
+        Assert.Equal(ReleaseService.DefaultWait, second.EffectiveAt - second.RequestedAt);
+
+        var status = (await reader.GetFromJsonAsync<StatusDto>("v1/status"))!;
+        Assert.Equal(1, status.PendingReleases);
+        Assert.Null(status.ClockSuspicion);
+        var releases = (await reader.GetFromJsonAsync<List<ReleaseDto>>("v1/releases"))!;
+        Assert.Equal(["cancelled", "pending"], releases.Select(r => r.Status));
+    }
+
+    [Fact]
+    public async Task A_legal_hold_over_http_refuses_a_release()
+    {
+        await using var vault = await RunningVault.StartAsync();
+        using var admin = vault.Client(vault.AddClient(VaultRole.Admin));
+        var tenant = Guid.NewGuid();
+
+        Assert.Equal(HttpStatusCode.OK, (await admin.PostAsJsonAsync("v1/legal-holds", new LegalHoldRequest(tenant, null))).StatusCode);
+        var refused = await admin.PostAsJsonAsync("v1/releases", new ReleaseRequest("tenant", tenant, null, null));
+
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
     }
 
     [Fact]
