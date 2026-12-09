@@ -1,5 +1,6 @@
 using Temporalio.Activities;
 using Temporalio.Workflows;
+using Vaulty.Infrastructure.Monitoring;
 using Vaulty.Infrastructure.Notifications;
 
 namespace Vaulty.Workflows.Notifications;
@@ -60,4 +61,39 @@ public sealed class NotificationActivities(NotificationDispatcher dispatcher)
 
     [Activity("NotifyDigest")]
     public Task<int> DigestAsync() => dispatcher.SendDigestsAsync(ActivityExecutionContext.Current.CancellationToken);
+}
+
+/// <summary>
+/// Every five minutes: measures the disks of the Vaulty host and raises or closes their alerts. With the alert mail of the
+/// notification sweep a minute later, a disk over its threshold is in the portal and in the mail within ten minutes.
+/// </summary>
+[Workflow]
+public sealed class HostDiskWatchWorkflow
+{
+    public const string Id = "host-disk-watch";
+    public const string Cron = "*/5 * * * *";
+
+    [WorkflowRun]
+    public async Task<int> RunAsync()
+    {
+        try
+        {
+            return await Workflow.ExecuteActivityAsync((HostDiskActivities a) => a.CheckAsync(), ActivityPolicies.Database());
+        }
+        catch (Temporalio.Exceptions.ActivityFailureException)
+        {
+            return -1; // the next run tries again
+        }
+    }
+}
+
+public sealed class HostDiskActivities(HostDiskMonitor monitor)
+{
+    /// <summary>Returns the number of disks above a threshold or filling within the trend horizon.</summary>
+    [Activity("HostDiskCheck")]
+    public async Task<int> CheckAsync()
+    {
+        var assessments = await monitor.CheckAsync(ActivityExecutionContext.Current.CancellationToken).ConfigureAwait(false);
+        return assessments.Count(a => a.Level != DiskLevel.Ok || a.FillsSoon);
+    }
 }

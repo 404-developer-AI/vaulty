@@ -13,9 +13,10 @@ fqdn: backup.example.com
 admin_email: admin@example.com     # ACME account and first administrator
 timezone: Europe/Brussels
 
-data_disk:
-  device: /dev/sdb                 # block device for PostgreSQL and staging data; omit to use the system disk
-  luks: true                       # LUKS2, enrolled to TPM 2.0 when present, recovery passphrase in the report
+disks:                             # a new installation needs three disks; the system disk (64 GB) holds /
+  postgresql: /dev/sdb             # empty disk of 256 GB for the database, mounted at /srv/vaulty-data
+  staging: /dev/sdc                # empty disk of 128 GB for the work space, mounted at /var/lib/vaulty/staging
+  luks: true                       # LUKS2 on both, enrolled to TPM 2.0 when present, recovery passphrase in the report
 
 workers:
   instances: 4                     # default: vCPU / 2

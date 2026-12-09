@@ -67,6 +67,7 @@ internal sealed class FakeHost : IHostShell
         // systemd-creds keeps what it encrypts (as plain text in this fake) and gives it back on decrypt.
         if (file == "systemd-creds" && a[0] == "encrypt") { Files[a[^1]] = input ?? ""; return Task.FromResult(new ProcessResult(0, "", "")); }
         if (file == "systemd-creds" && a[0] == "decrypt") return Task.FromResult(Files.TryGetValue(a[^2], out var plain) ? new ProcessResult(0, plain, "") : new ProcessResult(1, "", "no such credential"));
+        if (Disks(file, a) is { } disk) return Task.FromResult(disk);
         var output = (file, a.FirstOrDefault()) switch
         {
             ("nproc", _) => "8",
@@ -95,6 +96,34 @@ internal sealed class FakeHost : IHostShell
         return Task.FromResult(new ProcessResult(exit, output, ""));
     }
 
+    /// <summary>A system disk of 64 GiB with / on its second partition, and two empty disks: /dev/sdb (256 GiB) and /dev/sdc (128 GiB).</summary>
+    public Dictionary<string, (string Type, long Size)> BlockDevices { get; } = new(StringComparer.Ordinal)
+    {
+        ["/dev/sdb"] = ("disk", 256L << 30),
+        ["/dev/sdc"] = ("disk", 128L << 30),
+    };
+
+    public long SystemDiskSize { get; set; } = 64L << 30;
+
+    /// <summary>Directories that are a mount point of their own (findmnt -T); by default the host has its three disks.</summary>
+    public HashSet<string> MountPoints { get; } = new(StringComparer.Ordinal) { "/", Paths.Data, Paths.Staging };
+
+    private ProcessResult? Disks(string file, string[] a)
+    {
+        if (file == "findmnt" && a.SequenceEqual(["-n", "-o", "SOURCE", "/"])) return new ProcessResult(0, "/dev/sda2\n", "");
+        if (file == "findmnt" && a.Length == 5 && a[3] == "-T")
+        {
+            var target = MountPoints.Where(m => a[4] == m || a[4].StartsWith(m.TrimEnd('/') + "/", StringComparison.Ordinal)).MaxBy(m => m.Length) ?? "/";
+            return new ProcessResult(0, target + "\n", "");
+        }
+        if (file == "blkid" && a[0] == "-s" && a[1] == "UUID") return new ProcessResult(0, $"0000000{a[^1].Length}-0000-4000-8000-{a[^1][^1]}00000000000\n", "");
+        if (file != "lsblk") return null;
+        if (a[0] == "-bnrs") return new ProcessResult(0, $"sda2 part {SystemDiskSize - (1L << 30)}\nsda disk {SystemDiskSize}\n", "");
+        if (a[0] == "-bndr") return BlockDevices.TryGetValue(a[^1], out var d) ? new ProcessResult(0, $"{a[^1][5..]} {d.Type} {d.Size}\n", "") : new ProcessResult(32, "", "not a block device");
+        if (a[0] == "-nr") return new ProcessResult(0, $"{a[^1][5..]} \n", "");
+        return null;
+    }
+
     public bool FileExists(string path) => Files.ContainsKey(path) || FromRepository(path) is not null;
     public bool DirectoryExists(string path) => Directories.Contains(path);
     public string ReadFile(string path) => Files.TryGetValue(path, out var c) ? c : FromRepository(path) ?? throw new FileNotFoundException(path);
@@ -112,7 +141,10 @@ internal sealed class FakeHost : IHostShell
 
 public sealed class CliTests
 {
-    private static readonly InstallAnswers Answers = new() { Fqdn = "backup.example.com", AdminEmail = "admin@example.com", Environment = "staging", Workers = 2 };
+    private static readonly InstallAnswers Answers = new()
+    {
+        Fqdn = "backup.example.com", AdminEmail = "admin@example.com", Environment = "staging", Workers = 2, DataDisk = "/dev/sdb", StagingDisk = "/dev/sdc",
+    };
     private static readonly HostFacts Host = new("vaulty-test.example.com", 8, 16000, false, "ubuntu", "24.04", "x86_64");
 
     private static InstallContext Context(FakeHost host, TextWriter? log = null, InstallAnswers? answers = null) =>
@@ -178,7 +210,11 @@ public sealed class CliTests
     {
         var host = new FakeHost();
         var answers = InstallAnswers.Parse(host.ReadFile($"{FakeHost.Release}/answers.example.yaml"));
-        Assert.Equal(("backup.example.com", "admin@example.com", "/dev/sdb", 4, "Europe/Brussels"), (answers.Fqdn, answers.AdminEmail, answers.DataDisk, answers.Workers!.Value, answers.TimeZone));
+        Assert.Equal(("backup.example.com", "admin@example.com", "/dev/sdb", "/dev/sdc", 4, "Europe/Brussels"),
+            (answers.Fqdn, answers.AdminEmail, answers.DataDisk, answers.StagingDisk, answers.Workers!.Value, answers.TimeZone));
+        // An answers file of 0.1.0 with its single data disk is refused with a pointer to the new block.
+        Assert.Contains(InstallAnswers.Parse("fqdn: backup.example.com\nadmin_email: admin@example.com\ndata_disk:\n  device: /dev/sdb\n").Validate(8),
+            p => p.Contains("disks.postgresql and disks.staging", StringComparison.Ordinal));
         Assert.Equal("Vaulty <vaulty@example.com>", answers.Smtp!.From);
         Assert.Equal(30, answers.PgBackRest!.RetentionFull);
         Assert.Empty(answers.Validate(8));
@@ -446,6 +482,153 @@ public sealed class CliTests
         Assert.DoesNotContain(host.Files.Keys, k => k.StartsWith("/etc/systemd/system/vaulty", StringComparison.Ordinal) || k.StartsWith(Paths.Etc, StringComparison.Ordinal));
         foreach (var user in Paths.ServiceUsers) Assert.Contains($"userdel {user}", host.CommandLines);
         Assert.Contains("pg_dropcluster --stop 17 main", host.CommandLines);
+    }
+
+    [Fact]
+    public async Task A_new_installation_without_three_disks_is_refused_with_an_explanation_and_changes_nothing()
+    {
+        var host = new FakeHost();
+        using var log = new StringWriter();
+        Assert.Equal(1, await new Installer().RunAsync(Context(host, log, Answers with { DataDisk = null, StagingDisk = null }), resume: false));
+        var text = log.ToString();
+        Assert.Contains("[fail] preflight: A new Vaulty installation needs three disks: a system disk of 64 GB (/), an empty disk of 256 GB for PostgreSQL", text, StringComparison.Ordinal);
+        Assert.Contains("(only the system disk was named.)", text, StringComparison.Ordinal);
+        Assert.Contains("nothing on this host was changed", text, StringComparison.Ordinal);
+        // Nothing to resume, nothing installed: the next run starts afresh.
+        Assert.False(host.FileExists(Paths.InstallState));
+        Assert.DoesNotContain(host.Commands, c => c.File is "apt-get" or "cryptsetup" or "mkfs.ext4" or "useradd" or "ufw");
+        Assert.Equal(0, await new Installer().RunAsync(Context(host), resume: false));
+    }
+
+    [Theory]
+    [InlineData("small-system", "The system disk is 53.7 GB; at least 64 GB is needed.")]
+    [InlineData("small-data", "The PostgreSQL disk /dev/sdb is 107.4 GB; at least 256 GB is needed.")]
+    [InlineData("small-staging", "The work space disk /dev/sdc is 64.4 GB; at least 128 GB is needed.")]
+    [InlineData("same", "The PostgreSQL disk and the work space disk are both /dev/sdb; they must be two different disks.")]
+    [InlineData("system", "The PostgreSQL disk /dev/sda is the system disk; give an empty, separate disk.")]
+    [InlineData("missing", "The work space disk /dev/sdz does not exist on this host.")]
+    [InlineData("partition", "The PostgreSQL disk /dev/sdb1 is a partition, not a whole disk; give a disk such as /dev/sdb.")]
+    [InlineData("loop", "The PostgreSQL disk /dev/loop7 is a loop device, not a whole disk; give a disk such as /dev/sdb.")]
+    [InlineData("data", "The work space disk /dev/sdc holds data (ext4, label backups). Vaulty formats only an empty disk; if everything on it may be erased, clear it first with: wipefs -a /dev/sdc")]
+    [InlineData("partitions", "The PostgreSQL disk /dev/sdb has partitions; Vaulty uses a whole, empty disk.")]
+    [InlineData("mounted", "The PostgreSQL disk /dev/sdb is in use (mounted at /mnt/old).")]
+    public async Task A_disk_that_is_too_small_shared_in_use_or_not_empty_is_refused(string problem, string expected)
+    {
+        var host = new FakeHost();
+        var answers = Answers;
+        switch (problem)
+        {
+            case "small-system": host.SystemDiskSize = 50L << 30; break;
+            case "small-data": host.BlockDevices["/dev/sdb"] = ("disk", 100L << 30); break;
+            case "small-staging": host.BlockDevices["/dev/sdc"] = ("disk", 60L << 30); break;
+            case "same": answers = answers with { StagingDisk = "/dev/sdb" }; break;
+            case "system": host.BlockDevices["/dev/sda"] = ("disk", 64L << 30); answers = answers with { DataDisk = "/dev/sda" }; break;
+            case "missing": answers = answers with { StagingDisk = "/dev/sdz" }; break;
+            case "partition": host.BlockDevices["/dev/sdb1"] = ("part", 300L << 30); answers = answers with { DataDisk = "/dev/sdb1" }; break;
+            case "loop": host.BlockDevices["/dev/loop7"] = ("loop", 300L << 30); answers = answers with { DataDisk = "/dev/loop7" }; break;
+            case "data":
+                host.Script = (file, args) => file == "blkid" && args[0] == "-p" && args[^1] == "/dev/sdc"
+                    ? new ProcessResult(0, args.Contains("TYPE") ? "ext4\n" : "backups\n", "") : null;
+                break;
+            case "partitions":
+                host.Script = (file, args) => file == "lsblk" && args[0] == "-nr" && args[^1] == "/dev/sdb" ? new ProcessResult(0, "sdb \nsdb1 \n", "") : null;
+                break;
+            case "mounted":
+                host.Script = (file, args) => file == "lsblk" && args[0] == "-nr" && args[^1] == "/dev/sdb" ? new ProcessResult(0, "sdb /mnt/old\n", "") : null;
+                break;
+        }
+        using var log = new StringWriter();
+        Assert.Equal(1, await new Installer().RunAsync(Context(host, log, answers), resume: false));
+        Assert.Contains(expected, log.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(host.Commands, c => c.File is "cryptsetup" or "mkfs.ext4" or "apt-get");
+    }
+
+    [Fact]
+    public async Task A_loop_device_stands_in_for_a_disk_only_on_a_development_host_and_a_disk_vaulty_formatted_itself_is_taken_again()
+    {
+        var host = new FakeHost();
+        host.BlockDevices["/dev/loop7"] = ("loop", 300L << 30);
+        host.BlockDevices["/dev/loop8"] = ("loop", 130L << 30);
+        // The work space disk was formatted by an earlier run that stopped: its label says it is Vaulty's.
+        host.Script = (file, args) => file == "blkid" && args[0] == "-p" && args[^1] == "/dev/loop8"
+            ? new ProcessResult(0, args.Contains("TYPE") ? "crypto_LUKS\n" : "vaulty-staging\n", "") : null;
+        Assert.Empty(await DiskLayout.CheckNewAsync(host, Answers with { Environment = "development", DataDisk = "/dev/loop7", StagingDisk = "/dev/loop8" },
+            CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Three_disks_are_encrypted_formatted_mounted_and_recorded()
+    {
+        var host = await InstalledAsync();
+        var install = new FakeHost();
+        Assert.Equal(0, await new Installer().RunAsync(Context(install), resume: false));
+        var lines = install.CommandLines.ToList();
+        foreach (var (device, name, mount) in new[] { ("/dev/sdb", "vaulty-data", Paths.Data), ("/dev/sdc", "vaulty-staging", Paths.Staging) })
+        {
+            Assert.Contains(lines, l => l.StartsWith("cryptsetup luksFormat", StringComparison.Ordinal) && l.Contains($"--label {name}", StringComparison.Ordinal) && l.EndsWith(device, StringComparison.Ordinal));
+            Assert.Contains($"cryptsetup open --key-file - {device} {name}", lines);
+            Assert.Contains($"mkfs.ext4 -q -L {name} /dev/mapper/{name}", lines);
+            Assert.Contains($"mount {mount}", lines);
+            Assert.Contains($"/dev/mapper/{name} {mount} ext4 defaults,noatime,nofail 0 2", install.Files["/etc/fstab"], StringComparison.Ordinal);
+            Assert.Contains($"{name} UUID=", install.Files["/etc/crypttab"], StringComparison.Ordinal);
+        }
+        // One passphrase for both, so the report holds one recovery line.
+        var passphrases = install.Commands.Where(c => c.File == "cryptsetup" && c.Args[0] == "luksFormat").Select(c => c.Input).Distinct().ToList();
+        Assert.Single(passphrases);
+        Assert.True(lines.FindIndex(l => l == $"mount {Paths.Staging}") < lines.FindIndex(l => l == $"chgrp vaulty {Paths.Staging}"), "the work space gets its group after mounting");
+        Assert.Contains("chmod 0770 " + Paths.Staging, lines);
+        using var config = JsonDocument.Parse(install.Files[Paths.Config]);
+        Assert.Equal("/dev/sdc", config.RootElement.GetProperty("Install").GetProperty("StagingDisk").GetString());
+        var report = Assert.Single(install.Files, f => f.Key.StartsWith("/root/vaulty-install-report-", StringComparison.Ordinal)).Value;
+        Assert.Contains("/dev/sdb, LUKS2, passphrase only; work space on /dev/sdc, LUKS2, passphrase only at /var/lib/vaulty/staging", report, StringComparison.Ordinal);
+
+        // Uninstall --purge closes both disks and removes their lines.
+        Assert.Equal(0, await CliApp.RunAsync(["uninstall", "--purge", "--confirm", "vaulty-test.example.com"], host, TextWriter.Null, TextWriter.Null, checkRoot: false));
+        Assert.Contains("cryptsetup close vaulty-staging", host.CommandLines);
+        Assert.Contains("cryptsetup close vaulty-data", host.CommandLines);
+    }
+
+    [Fact]
+    public async Task Doctor_shows_the_disks_and_reports_a_full_disk_a_fast_growing_one_and_a_host_on_one_disk()
+    {
+        var host = await InstalledAsync();
+        var disks = "ok|system disk (/): 31 % of 68.7 GB used\nok|PostgreSQL disk (/srv/vaulty-data): 12 % of 274.9 GB used\nok|work space disk (/var/lib/vaulty/staging): 2 % of 137.4 GB used\n";
+        host.Script = (file, args) => file == "systemd-run" && args[^1] == "disks" ? new ProcessResult(0, disks, "") : null;
+        Assert.Empty(await Doctor.CheckAsync(host, 2, CancellationToken.None));
+        Assert.Equal(3, (await Doctor.DisksAsync(host, CancellationToken.None)).Count(d => !d.Finding));
+        Assert.Contains(host.Commands, c => c.File == "systemd-run" && c.Args.Contains("--uid=vaulty-web") && c.Args[^1] == "disks");
+
+        disks = "critical|PostgreSQL disk (/srv/vaulty-data): 87 % of 274.9 GB used, critical\ntrend|work space disk (/var/lib/vaulty/staging): 40 % of 137.4 GB used; grows 1.6 GB a day, full in about 51 days\n";
+        var findings = await Doctor.CheckAsync(host, 2, CancellationToken.None);
+        Assert.Contains("disk: PostgreSQL disk (/srv/vaulty-data): 87 % of 274.9 GB used, critical (enlarge it)", findings);
+        Assert.Contains(findings, f => f.StartsWith("disk: work space disk", StringComparison.Ordinal) && f.EndsWith("(full within 60 days at this growth; plan to enlarge it)", StringComparison.Ordinal));
+
+        // A host installed before 0.2.0 on one disk: a finding with the way to three disks.
+        disks = "";
+        host.MountPoints.Remove(Paths.Data);
+        host.MountPoints.Remove(Paths.Staging);
+        findings = await Doctor.CheckAsync(host, 2, CancellationToken.None);
+        Assert.Contains($"disk layout: {Paths.Data} is on the system disk, not on a PostgreSQL disk of its own. {DiskLayout.MigrationHint}", findings);
+        Assert.Contains(findings, f => f.StartsWith($"disk layout: {Paths.Staging} is on the system disk", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_update_of_a_host_on_one_disk_works_and_warns_with_the_way_to_three_disks()
+    {
+        var host = await InstalledAsync();
+        host.MountPoints.Remove(Paths.Data);
+        host.MountPoints.Remove(Paths.Staging);
+        using var log = new StringWriter();
+        Assert.Equal(0, await new Updater(host, log) { HealthTimeout = TimeSpan.Zero }.UpdateAsync(FakeHost.NextRelease, null, false, false));
+        Assert.Contains($"WARNING: {Paths.Data} is on the system disk, not on a PostgreSQL disk of its own. New installations use three disks. {DiskLayout.MigrationHint}",
+            log.ToString(), StringComparison.Ordinal);
+
+        host.MountPoints.Add(Paths.Data);
+        host.MountPoints.Add(Paths.Staging);
+        using var quiet = new StringWriter();
+        host.Links[Paths.Current] = FakeHost.Release;
+        Assert.Equal(0, await new Updater(host, quiet) { HealthTimeout = TimeSpan.Zero }.UpdateAsync(FakeHost.NextRelease, null, false, false));
+        Assert.DoesNotContain("WARNING", quiet.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

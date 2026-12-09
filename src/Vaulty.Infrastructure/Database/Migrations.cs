@@ -259,3 +259,10 @@ public sealed class PurgeMigration : SqlMigration
 {
     protected override string ScriptName => "0023_purge";
 }
+
+[DbContext(typeof(VaultyDbContext))]
+[Migration("20261111000024_HostDisks")]
+public sealed class HostDisksMigration : SqlMigration
+{
+    protected override string ScriptName => "0024_host_disks";
+}

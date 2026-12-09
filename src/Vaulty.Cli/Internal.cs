@@ -74,6 +74,16 @@ public static class Internal
                         await output.WriteLineAsync(orphan.ToString()).ConfigureAwait(false);
                     }
                     return 0;
+                case "disks":
+                    // Measured here, by the CLI on the host; the trend comes from the measurements the worker keeps.
+                    var monitor = new Vaulty.Infrastructure.Monitoring.HostDiskMonitor(dataSource, new Vaulty.Infrastructure.Monitoring.SystemDiskProbe(), TimeProvider.System,
+                        new Vaulty.Infrastructure.Monitoring.HostDiskOptions { Host = hostId });
+                    foreach (var disk in await monitor.AssessAsync(record: false, ct).ConfigureAwait(false))
+                    {
+                        var level = disk.Level.ToString().ToLowerInvariant();
+                        await output.WriteLineAsync($"{(disk.FillsSoon && disk.Level == Vaulty.Infrastructure.Monitoring.DiskLevel.Ok ? "trend" : level)}|{disk}").ConfigureAwait(false);
+                    }
+                    return 0;
                 case "rekey" when args.Length >= 3:
                     var fresh = Convert.FromBase64String((await Console.In.ReadToEndAsync(ct).ConfigureAwait(false)).Trim());
                     try

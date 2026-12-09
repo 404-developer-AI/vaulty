@@ -74,6 +74,7 @@ public static class NotificationKinds
     public const string VerificationFailed = "verification.failed";
     public const string RestoreCompleted = "restore.completed";
     public const string TenantDeletionPending = "tenant.deletion_pending";
+    public const string HostDisk = "host.disk";
 
     public static readonly IReadOnlyList<(string Kind, string Description)> All =
     [
@@ -85,6 +86,7 @@ public static class NotificationKinds
         (VerificationFailed, "Verification found a problem in stored data"),
         (RestoreCompleted, "A restore or export finished"),
         (TenantDeletionPending, "Deletion of a tenant was requested"),
+        (HostDisk, "A disk of the Vaulty host needs to be enlarged"),
     ];
 
     public static bool Exists(string kind) => All.Any(k => k.Kind == kind);

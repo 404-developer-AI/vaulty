@@ -109,16 +109,35 @@ All notable changes to this project are documented in this file. The format foll
   longer exists or was purged, or at a protected object that no longer exists. `vaulty doctor` reports them; the
   nightly garbage collection raises a critical alert in the organization while they exist and closes it once they are
   gone.
+- Three disks on every new installation: a system disk of 64 GB, an empty disk of 256 GB for PostgreSQL
+  (`/srv/vaulty-data`) and an empty disk of 128 GB for the work space (`/var/lib/vaulty/staging`), both encrypted with
+  LUKS2. The installer checks the layout before it changes anything and refuses, with an explanation, a host without
+  the two extra disks, a disk that is too small, the system disk, a partition, and a disk with partitions, a file
+  system or a mount of its own; a refused run leaves nothing behind. The answers file names the disks in a new
+  `disks` block (`postgresql`, `staging`, `luks`).
+- Disk monitoring on the Vaulty host every five minutes: a warning from 70 % used, a critical alert from 85 %, and a
+  warning when, at the growth of the last 30 days, a disk is full within 60 days. The alerts go to every organization
+  on the host, in the web interface for those who manage settings and by mail; a change of severity raises a new alert,
+  an open one keeps its numbers current. Measurements are kept per hour for 90 days. New webhook event `host.disk`.
+- `vaulty doctor` shows the three disks, their use and growth, and reports a disk above a threshold, one that fills
+  within 60 days and a host that keeps its database or work space on the system disk.
+- A migration path from one disk to three in the installation guide (`deploy/install/README.md`).
 
 ### Changed
 
 - The version is now 0.2.0 in development.
+- The answers file's `data_disk` block is replaced by `disks`; an answers file with `data_disk` is refused with a
+  pointer to the new block. Existing installations with one disk keep working; `vaulty update` warns and points to
+  the migration path.
+- `vaulty uninstall --purge` also closes and removes the work space disk; `vaulty status` shows the work space disk.
 - The web service may now read and remove exports on the staging disk.
 - Garbage collection on a vault reads with the reader certificate (the garbage-collection certificate may only list,
   delete and shred) and lets the vault decide, from its own claims, which stored objects may go.
 
 ### Fixed
 
+- The installer no longer formats a disk that holds data: a disk it did not format itself (recognized by its label) is
+  refused instead of being overwritten.
 - Garbage collection of a tenant that never had a snapshot no longer tries to create a data key, which its role may
   not do; it now has nothing to read and ends at once.
 - The garbage collection activity reports its progress to Temporal, so a long run is no longer stopped after 30

@@ -13,8 +13,16 @@ public sealed partial record InstallAnswers
     public string Fqdn { get; init; } = "";
     public string AdminEmail { get; init; } = "";
     public string? TimeZone { get; init; }
+    /// <summary>The disk for PostgreSQL, mounted at /srv/vaulty-data (named DataDisk since 0.1.0).</summary>
     public string? DataDisk { get; init; }
+
+    /// <summary>The disk for the temporary work space (packs being built, restore and export buffers).</summary>
+    public string? StagingDisk { get; init; }
+
     public bool Luks { get; init; } = true;
+
+    /// <summary>Set when an answers file still uses the single data disk of 0.1.0.</summary>
+    public bool LegacyDataDisk { get; init; }
     public int? Workers { get; init; }
     public string? SshAllowFrom { get; init; }
     public PgBackRestAnswers? PgBackRest { get; init; }
@@ -48,7 +56,9 @@ public sealed partial record InstallAnswers
         if (Uri.CheckHostName(Fqdn) is UriHostNameType.Unknown || Fqdn.Length == 0) problems.Add("fqdn must be a host name, for example backup.example.com.");
         if (!System.Net.Mail.MailAddress.TryCreate(AdminEmail, out _)) problems.Add("admin_email must be an e-mail address.");
         if (Workers is { } w && (w < 1 || w > Math.Max(1, vcpu))) problems.Add($"workers.instances must be between 1 and {Math.Max(1, vcpu)}.");
-        if (DataDisk is { } disk && !disk.StartsWith("/dev/", StringComparison.Ordinal)) problems.Add("data_disk.device must be a block device such as /dev/sdb.");
+        if (LegacyDataDisk) problems.Add("data_disk is replaced by the disks block: disks.postgresql and disks.staging (see answers.example.yaml).");
+        if (DataDisk is { } disk && !disk.StartsWith("/dev/", StringComparison.Ordinal)) problems.Add("disks.postgresql must be a block device such as /dev/sdb.");
+        if (StagingDisk is { } staging && !staging.StartsWith("/dev/", StringComparison.Ordinal)) problems.Add("disks.staging must be a block device such as /dev/sdc.");
         if (TimeZone is { } zone && !IsTimeZone(zone)) problems.Add($"timezone '{zone}' is not a known time zone; use an IANA name such as Europe/Brussels.");
         if (AutoUpdate is not ("none" or "patch")) problems.Add("update.auto must be none or patch.");
         if (AutoUpdate == "patch" && Environment == "production") problems.Add("automatic patch updates are for staging only.");
@@ -70,8 +80,10 @@ public sealed partial record InstallAnswers
             Fqdn = Get("fqdn") ?? "",
             AdminEmail = Get("admin_email") ?? "",
             TimeZone = Get("timezone"),
-            DataDisk = Get("data_disk.device"),
-            Luks = Bool("data_disk.luks", true),
+            DataDisk = Get("disks.postgresql"),
+            StagingDisk = Get("disks.staging"),
+            Luks = Bool("disks.luks", true),
+            LegacyDataDisk = Get("data_disk.device") is not null || Get("data_disk.luks") is not null,
             Workers = Int("workers.instances"),
             SshAllowFrom = Get("firewall.ssh_allow_from"),
             PgBackRest = Get("pgbackrest.bucket") is null ? null : new PgBackRestAnswers(Get("pgbackrest.s3_endpoint") ?? "", Get("pgbackrest.s3_region") ?? "",

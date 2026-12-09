@@ -246,6 +246,7 @@ public sealed class RestoreTests(TemporalFixture fixture, ITestOutputHelper outp
         output.WriteLine($"export of 5,000 items: {watch.Elapsed.TotalSeconds:F1} s in {harness.ExportUploads.PartsUploaded} parts");
         Assert.True(harness.ExportUploads.PartsUploaded > 4, $"{harness.ExportUploads.PartsUploaded} parts");
         Assert.DoesNotContain(new DirectoryInfo(Path.GetTempPath()).EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true })
+            .Where(f => !f.FullName.Contains("vaulty-vault-tests", StringComparison.Ordinal)) // the vault tests' own databases, written meanwhile
             .Where(f => { try { return f.LastWriteTimeUtc >= exportStarted && f.Length >= 1024 * 1024; } catch (IOException) { return false; } }), f => true);
 
         var key = Assert.Single(harness.ExportStore.Keys);

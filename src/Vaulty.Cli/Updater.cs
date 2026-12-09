@@ -64,6 +64,11 @@ public sealed class Updater(IHostShell shell, TextWriter log)
             foreach (var old in shell.ListDirectories(Paths.Releases).Where(r => r != target && r != current)) shell.DeleteDirectory(old);
             shell.WriteFile($"{Paths.State}/version", next.Version + "\n", UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
             await log.WriteLineAsync($"Vaulty {next.Version} is running; {context.Version} is kept for vaulty update --rollback.").ConfigureAwait(false);
+            // Hosts installed before 0.2.0 keep their one disk; the update works, but the layout is worth fixing.
+            foreach (var shared in await DiskLayout.SharedWithSystemAsync(shell, ct).ConfigureAwait(false))
+            {
+                await log.WriteLineAsync($"WARNING: {shared}. New installations use three disks. {DiskLayout.MigrationHint}").ConfigureAwait(false);
+            }
             return 0;
         }
 

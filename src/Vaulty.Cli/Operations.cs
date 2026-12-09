@@ -66,7 +66,7 @@ public static class Reports
             ["FQDN"] = c.Answers.Fqdn,
             ["RELEASE_DIR"] = c.ReleaseDirectory,
             ["PG_DATA_DIRECTORY"] = Paths.PgData,
-            ["DATA_DISK_SUMMARY"] = c.Answers.DataDisk is { } d ? $"{d}{(c.Answers.Luks ? c.Host.Tpm2 ? ", LUKS2, TPM2-bound" : ", LUKS2, passphrase only" : "")}" : "system disk",
+            ["DATA_DISK_SUMMARY"] = DiskSummary(c),
             ["TPM_SUMMARY"] = c.Host.Tpm2 ? "present; master key and data disk bound to it" : "not present; master key bound to the host key only (weaker, see vaulty status)",
             ["FIREWALL_SUMMARY"] = $"ufw active: 22 (limit{(c.Answers.SshAllowFrom is { } f ? $", from {f}" : "")}), 80, 443",
             ["UNATTENDED_UPGRADES_SUMMARY"] = "unattended-upgrades for security updates, reboot window 04:00",
@@ -89,6 +89,13 @@ public static class Reports
         var template = c.Shell.ReadFile(c.Template("report.template.txt"));
         var report = Templates.Render(template, v, "report");
         return includeSecrets ? report : Regex.Replace(report, @"(?ms)^SECRETS\n.*?(?=^DATABASE)", "SECRETS\n  Not shown again. Rotate with vaulty secrets rotate or vaulty secrets rekey.\n\n");
+    }
+
+    private static string DiskSummary(InstallContext c)
+    {
+        var luks = c.Answers.Luks ? c.Host.Tpm2 ? ", LUKS2, TPM2-bound" : ", LUKS2, passphrase only" : "";
+        var data = c.Answers.DataDisk is { } d ? $"{d}{luks}" : "system disk";
+        return c.Answers.StagingDisk is { } s ? $"{data}; work space on {s}{luks} at {Paths.Staging}" : data;
     }
 
     public static async Task<string> ServicesTableAsync(IHostShell shell, int workers, CancellationToken ct)
@@ -125,6 +132,7 @@ public static class Reports
             Fqdn = Text("Fqdn") ?? "",
             AdminEmail = Text("AdminEmail") ?? "",
             DataDisk = Text("DataDisk"),
+            StagingDisk = Text("StagingDisk"),
             Luks = install.TryGetProperty("Luks", out var l) && l.GetBoolean(),
             Workers = install.GetProperty("Workers").GetInt32(),
             AutoUpdate = Text("AutoUpdate") ?? "none",
@@ -195,7 +203,41 @@ public static partial class Doctor
         var ufw = (await shell.RunAsync("ufw", ["status"], cancellationToken: ct).ConfigureAwait(false)).Output;
         if (!ufw.Contains("Status: active", StringComparison.Ordinal)) findings.Add("the firewall (ufw) is not active");
         findings.AddRange(await OrphansAsync(shell, ct).ConfigureAwait(false));
+        findings.AddRange((await DisksAsync(shell, ct).ConfigureAwait(false)).Where(d => d.Finding).Select(d => d.Line));
         return findings;
+    }
+
+    /// <summary>
+    /// The disks of the host, as the portal sees them: use against the thresholds of 70 % and 85 %, the growth trend, and
+    /// whether the host has the three disks. Everything but a disk in good order is a finding.
+    /// </summary>
+    public static async Task<IReadOnlyList<(bool Finding, string Line)>> DisksAsync(IHostShell shell, CancellationToken ct)
+    {
+        var lines = new List<(bool, string)>();
+        try
+        {
+            var output = await Internal.ViaServiceAsync(shell, ["disks"], null, ct).ConfigureAwait(false);
+            foreach (var row in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var parts = row.Split('|', 2);
+                if (parts.Length != 2) continue;
+                lines.Add(parts[0] switch
+                {
+                    "ok" => (false, $"disk: {parts[1]}"),
+                    "trend" => (true, $"disk: {parts[1]} (full within 60 days at this growth; plan to enlarge it)"),
+                    _ => (true, $"disk: {parts[1]} (enlarge it)"),
+                });
+            }
+        }
+        catch (InstallException ex)
+        {
+            lines.Add((true, $"the disks could not be checked: {ex.Message}"));
+        }
+        foreach (var shared in await DiskLayout.SharedWithSystemAsync(shell, ct).ConfigureAwait(false))
+        {
+            lines.Add((true, $"disk layout: {shared}. {DiskLayout.MigrationHint}"));
+        }
+        return lines;
     }
 
     /// <summary>Rows in the database that belong to a tenant or protected object that no longer exists (identifiers and counts only).</summary>

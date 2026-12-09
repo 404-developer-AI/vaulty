@@ -86,6 +86,13 @@ public sealed class Installer(IReadOnlyList<IInstallStep>? steps = null)
                                        or JsonException or KeyNotFoundException)
             {
                 await context.Log.WriteLineAsync($"  [fail] {step.Name}: {ex.Message}").ConfigureAwait(false);
+                if (completed.Count == 0 && step.Name == InstallSteps.PreflightName)
+                {
+                    // The checks change nothing on the host, so there is nothing to resume: the next run starts afresh.
+                    await context.Log.WriteLineAsync("The installation did not start; nothing on this host was changed. Fix the cause above and run the installation again.")
+                        .ConfigureAwait(false);
+                    return 1;
+                }
                 await SaveAsync(context, completed, cancellationToken).ConfigureAwait(false);
                 await StopVaultyAsync(shell, context.Workers, cancellationToken).ConfigureAwait(false);
                 await context.Log.WriteLineAsync("The installation stopped; nothing of Vaulty is left running. Fix the cause above, then run: vaulty install --resume")
@@ -123,12 +130,14 @@ public sealed class Installer(IReadOnlyList<IInstallStep>? steps = null)
 
 public static class InstallSteps
 {
+    public const string PreflightName = "preflight";
+
     public static IReadOnlyList<IInstallStep> All { get; } =
     [
-        new Step("preflight", Preflight),
+        new Step(PreflightName, Preflight),
         new Step("os packages and firewall", OsAsync),
         new Step("users and directories", UsersAsync),
-        new Step("data disk", DataDiskAsync),
+        new Step("disks", DisksAsync),
         new Step("credentials", CredentialsAsync),
         new Step("postgresql", PostgresAsync),
         new Step("pgbackrest", PgBackRestAsync),
@@ -202,6 +211,8 @@ public static class InstallSteps
                 throw new InstallException($"Port {port} is in use by another program; Vaulty needs 80 and 443.");
             }
         }
+        var disks = await DiskLayout.CheckNewAsync(c.Shell, c.Answers, ct).ConfigureAwait(false);
+        if (disks.Count > 0) throw new InstallException(string.Join(" ", disks));
         if (!h.Tpm2) await c.Log.WriteLineAsync("  WARNING: no TPM 2.0; the master key is bound to this host's key only. This is shown in the report and in vaulty status.").ConfigureAwait(false);
     }
 
@@ -246,43 +257,53 @@ public static class InstallSteps
         await c.Shell.RunCheckedAsync("chgrp", ["vaulty", Paths.Etc, Paths.Lib, $"{Paths.Lib}/dataprotection"], cancellationToken: ct).ConfigureAwait(false);
     }
 
-    internal static async Task DataDiskAsync(InstallContext c, CancellationToken ct)
+    /// <summary>
+    /// The PostgreSQL disk at /srv/vaulty-data and the work space disk at /var/lib/vaulty/staging, each LUKS2-encrypted with
+    /// the same recovery passphrase (one line in the report) and enrolled to the TPM when there is one. A host installed
+    /// before 0.2.0 without disks keeps both directories on the system disk.
+    /// </summary>
+    internal static async Task DisksAsync(InstallContext c, CancellationToken ct)
     {
-        if (c.Answers.DataDisk is not { } device)
-        {
-            c.Shell.CreateDirectory(Paths.Data, Public);
-        }
-        else if (!(await c.Shell.RunAsync("findmnt", ["-n", Paths.Data], cancellationToken: ct).ConfigureAwait(false)).Succeeded)
-        {
-            var target = device;
-            if (c.Answers.Luks)
-            {
-                c.Secrets.LuksPassphrase ??= string.Join('-', Enumerable.Range(0, 6).Select(_ => Installer.Random(3)));
-                if (!(await c.Shell.RunAsync("cryptsetup", ["isLuks", device], cancellationToken: ct).ConfigureAwait(false)).Succeeded)
-                {
-                    await c.Shell.RunCheckedAsync("cryptsetup", ["luksFormat", "--batch-mode", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
-                        "--pbkdf", "argon2id", "--key-file", "-", device], c.Secrets.LuksPassphrase, cancellationToken: ct).ConfigureAwait(false);
-                }
-                if (c.Host.Tpm2)
-                {
-                    await c.Shell.RunCheckedAsync("systemd-cryptenroll", ["--tpm2-device=auto", "--tpm2-pcrs=7", $"--unlock-key-file=/dev/stdin", device],
-                        c.Secrets.LuksPassphrase, cancellationToken: ct).ConfigureAwait(false);
-                }
-                await c.Shell.RunAsync("cryptsetup", ["open", "--key-file", "-", device, "vaulty-data"], c.Secrets.LuksPassphrase, cancellationToken: ct).ConfigureAwait(false);
-                target = "/dev/mapper/vaulty-data";
-                var uuid = (await c.Shell.RunCheckedAsync("blkid", ["-s", "UUID", "-o", "value", device], cancellationToken: ct).ConfigureAwait(false)).Trim();
-                c.Shell.WriteFile("/etc/crypttab", Upsert(c, "/etc/crypttab", "vaulty-data", $"vaulty-data UUID={uuid} none luks,discard{(c.Host.Tpm2 ? ",tpm2-device=auto" : "")}"), Rw);
-            }
-            if (!(await c.Shell.RunAsync("blkid", [target], cancellationToken: ct).ConfigureAwait(false)).Succeeded)
-            {
-                await c.Shell.RunCheckedAsync("mkfs.ext4", ["-q", "-L", "vaulty-data", target], cancellationToken: ct).ConfigureAwait(false);
-            }
-            c.Shell.CreateDirectory(Paths.Data, Public);
-            c.Shell.WriteFile("/etc/fstab", Upsert(c, "/etc/fstab", Paths.Data, $"{target} {Paths.Data} ext4 defaults,noatime,nofail 0 2"), RwR);
-            await c.Shell.RunCheckedAsync("mount", [Paths.Data], cancellationToken: ct).ConfigureAwait(false);
-        }
-        c.Shell.CreateDirectory(Paths.Staging, RwxRx | UnixFileMode.GroupWrite);
+        if (c.Answers.DataDisk is { } data) await MountAsync(c, data, DiskLayout.Postgres, ct).ConfigureAwait(false);
+        else c.Shell.CreateDirectory(Paths.Data, Public);
+        if (c.Answers.StagingDisk is { } staging) await MountAsync(c, staging, DiskLayout.Staging, ct).ConfigureAwait(false);
+        else c.Shell.CreateDirectory(Paths.Staging, RwxRx | UnixFileMode.GroupWrite);
+        // A mounted file system brings its own root directory: its owner and mode are set after mounting.
         await c.Shell.RunCheckedAsync("chgrp", ["vaulty", Paths.Staging], cancellationToken: ct).ConfigureAwait(false);
+        await c.Shell.RunCheckedAsync("chmod", ["0770", Paths.Staging], cancellationToken: ct).ConfigureAwait(false);
+    }
+
+    private static async Task MountAsync(InstallContext c, string device, DiskRequirement disk, CancellationToken ct)
+    {
+        var name = disk.MapperName!;
+        if ((await c.Shell.RunAsync("findmnt", ["-n", disk.MountPoint], cancellationToken: ct).ConfigureAwait(false)).Succeeded) return;
+        var target = device;
+        if (c.Answers.Luks)
+        {
+            c.Secrets.LuksPassphrase ??= string.Join('-', Enumerable.Range(0, 6).Select(_ => Installer.Random(3)));
+            if (!(await c.Shell.RunAsync("cryptsetup", ["isLuks", device], cancellationToken: ct).ConfigureAwait(false)).Succeeded)
+            {
+                // The label marks the disk as Vaulty's, so a run that did not finish can continue with it (and nothing else).
+                await c.Shell.RunCheckedAsync("cryptsetup", ["luksFormat", "--batch-mode", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
+                    "--pbkdf", "argon2id", "--label", name, "--key-file", "-", device], c.Secrets.LuksPassphrase, cancellationToken: ct).ConfigureAwait(false);
+            }
+            if (c.Host.Tpm2)
+            {
+                await c.Shell.RunCheckedAsync("systemd-cryptenroll", ["--tpm2-device=auto", "--tpm2-pcrs=7", $"--unlock-key-file=/dev/stdin", device],
+                    c.Secrets.LuksPassphrase, cancellationToken: ct).ConfigureAwait(false);
+            }
+            await c.Shell.RunAsync("cryptsetup", ["open", "--key-file", "-", device, name], c.Secrets.LuksPassphrase, cancellationToken: ct).ConfigureAwait(false);
+            target = $"/dev/mapper/{name}";
+            var uuid = (await c.Shell.RunCheckedAsync("blkid", ["-s", "UUID", "-o", "value", device], cancellationToken: ct).ConfigureAwait(false)).Trim();
+            c.Shell.WriteFile("/etc/crypttab", Upsert(c, "/etc/crypttab", name + " ", $"{name} UUID={uuid} none luks,discard{(c.Host.Tpm2 ? ",tpm2-device=auto" : "")}"), Rw);
+        }
+        if (!(await c.Shell.RunAsync("blkid", [target], cancellationToken: ct).ConfigureAwait(false)).Succeeded)
+        {
+            await c.Shell.RunCheckedAsync("mkfs.ext4", ["-q", "-L", name, target], cancellationToken: ct).ConfigureAwait(false);
+        }
+        c.Shell.CreateDirectory(disk.MountPoint, Public);
+        c.Shell.WriteFile("/etc/fstab", Upsert(c, "/etc/fstab", " " + disk.MountPoint + " ", $"{target} {disk.MountPoint} ext4 defaults,noatime,nofail 0 2"), RwR);
+        await c.Shell.RunCheckedAsync("mount", [disk.MountPoint], cancellationToken: ct).ConfigureAwait(false);
     }
 
     private static string Upsert(InstallContext c, string file, string key, string line)
@@ -544,7 +565,8 @@ public static class InstallSteps
                 ["AdminEmail"] = c.Answers.AdminEmail,
                 ["Workers"] = c.Workers,
                 ["DataDisk"] = c.Answers.DataDisk,
-                ["Luks"] = c.UseDataDisk && c.Answers.Luks,
+                ["StagingDisk"] = c.Answers.StagingDisk,
+                ["Luks"] = (c.UseDataDisk || c.Answers.StagingDisk is not null) && c.Answers.Luks,
                 ["Tpm2"] = c.Host.Tpm2,
                 ["PgBackRest"] = c.Answers.PgBackRest is not null,
                 ["AutoUpdate"] = c.Answers.AutoUpdate,

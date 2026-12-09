@@ -128,7 +128,9 @@ public static class WorkerHost
                     .AddWorkflow<DiscoveryWorkflow>()
                     .AddWorkflow<TenantHealthWorkflow>();
                 worker.AddScopedActivities<NotificationActivities>()
-                    .AddWorkflow<NotificationSweepWorkflow>();
+                    .AddWorkflow<NotificationSweepWorkflow>()
+                    .AddWorkflow<HostDiskWatchWorkflow>();
+                worker.AddScopedActivities<HostDiskActivities>();
             }
             if (queue == TaskQueues.Restore)
             {
@@ -183,6 +185,9 @@ public static class WorkerHost
         builder.Services.AddSingleton<IWebhookSender>(sp => new WebhookSender(sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<WebhookOptions>()));
         builder.Services.AddSingleton(new NotificationOptions());
         builder.Services.AddSingleton<NotificationDispatcher>();
+        builder.Services.AddSingleton<Vaulty.Infrastructure.Monitoring.IDiskProbe, Vaulty.Infrastructure.Monitoring.SystemDiskProbe>();
+        builder.Services.AddSingleton(new Vaulty.Infrastructure.Monitoring.HostDiskOptions { Host = builder.Configuration["Vaulty:HostId"] ?? Environment.MachineName });
+        builder.Services.AddSingleton<Vaulty.Infrastructure.Monitoring.HostDiskMonitor>();
         builder.Services.AddSingleton<GraphUsageStore>();
         builder.Services.AddHostedService<GraphUsageFlusher>();
         builder.Services.AddSingleton<Vaulty.Infrastructure.Restore.RestoreStore>();
@@ -225,6 +230,8 @@ public sealed class RecurringWorkflows(ITemporalClient client, WorkerSettings se
             new WorkflowOptions(TenantHealthWorkflow.Id, TaskQueues.Backup) { CronSchedule = TenantHealthWorkflow.Cron })).ConfigureAwait(false);
         await StartAsync("notification sweep", () => client.StartWorkflowAsync((NotificationSweepWorkflow w) => w.RunAsync(),
             new WorkflowOptions(NotificationSweepWorkflow.Id, TaskQueues.Backup) { CronSchedule = NotificationSweepWorkflow.Cron })).ConfigureAwait(false);
+        await StartAsync("host disk watch", () => client.StartWorkflowAsync((HostDiskWatchWorkflow w) => w.RunAsync(),
+            new WorkflowOptions(HostDiskWatchWorkflow.Id, TaskQueues.Backup) { CronSchedule = HostDiskWatchWorkflow.Cron })).ConfigureAwait(false);
     }
 
     private async Task StartAsync(string name, Func<Task> start)

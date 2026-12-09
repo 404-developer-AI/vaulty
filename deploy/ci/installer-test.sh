@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The installer test of CI on an ubuntu-24.04 runner (no TPM, no data disk): install with an answers file, doctor,
-# update, update to a release whose health check fails (automatic rollback), secret scan, uninstall --purge.
+# The installer test of CI on an ubuntu-24.04 runner (no TPM): refusal of a host with one disk, install with an answers
+# file on three disks (two loop devices on sparse files stand in for the PostgreSQL and work space disks), doctor, disk
+# measurements by the worker, update, update to a release whose health check fails (automatic rollback), secret scan,
+# uninstall --purge.
 # Runs as a user with passwordless sudo. Builds three local releases; signatures are skipped (local tarballs).
 set -euo pipefail
 
@@ -27,19 +29,56 @@ export VAULTY_RELEASE_BASE_URL="file://$REL"
 export VAULTY_SKIP_SIGNATURE_CHECK=1
 export VAULTY_INSTALL_VERBOSE=1
 
-step "install with an answers file"
 answers=$(mktemp)
-cat > "$answers" <<'EOF'
+write_answers() {
+  cat > "$answers" <<EOF
 profile: all-in-one
 environment: development
 fqdn: localhost
 admin_email: admin@example.com
 workers:
   instances: 1
+$1
 EOF
-sudo install -m 0600 -o root -g root "$answers" /root/vaulty-answers.yaml
+  sudo install -m 0600 -o root -g root "$answers" /root/vaulty-answers.yaml
+}
+
+step "a host with only its system disk is refused, and nothing is changed"
+write_answers ""
+set +e
+refusal=$(sudo -E bash "$ROOT/deploy/install/get-vaulty.sh" --version 0.0.0-ci.1 --answers /root/vaulty-answers.yaml 2>&1)
+code=$?
+set -e
+printf '%s\n' "$refusal" | tail -8
+[ "$code" != "0" ] || fail "the installer accepted a host without three disks"
+printf '%s' "$refusal" | grep -q "needs three disks" || fail "the refusal does not explain the three disks"
+sudo test ! -e /etc/vaulty/vaulty.json || fail "the refused installation wrote a configuration"
+sudo test ! -e /var/lib/vaulty/state/install.json || fail "the refused installation left a run to resume"
+getent passwd vaulty-web >/dev/null && fail "the refused installation created users"
+ls /etc/systemd/system/vaulty* >/dev/null 2>&1 && fail "the refused installation installed units"
+
+step "three disks: loop devices on sparse files of 256 and 128 GB"
+sudo mkdir -p /mnt/vaulty-ci-disks
+sudo truncate -s 256G /mnt/vaulty-ci-disks/postgresql.img
+sudo truncate -s 128G /mnt/vaulty-ci-disks/staging.img
+pg_disk=$(sudo losetup --find --show /mnt/vaulty-ci-disks/postgresql.img)
+staging_disk=$(sudo losetup --find --show /mnt/vaulty-ci-disks/staging.img)
+echo "PostgreSQL disk ${pg_disk}, work space disk ${staging_disk}"
+
+step "install with an answers file"
+write_answers "disks:
+  postgresql: ${pg_disk}
+  staging: ${staging_disk}"
 sudo -E bash "$ROOT/deploy/install/get-vaulty.sh" --version 0.0.0-ci.1 --answers /root/vaulty-answers.yaml
 sudo test ! -e /root/vaulty-answers.yaml || fail "the answers file was not removed"
+
+step "the database and the work space are on their own encrypted disks"
+[ "$(findmnt -n -o SOURCE /srv/vaulty-data)" = "/dev/mapper/vaulty-data" ] || fail "/srv/vaulty-data is not the encrypted PostgreSQL disk"
+[ "$(findmnt -n -o SOURCE /var/lib/vaulty/staging)" = "/dev/mapper/vaulty-staging" ] || fail "/var/lib/vaulty/staging is not the encrypted work space disk"
+[ "$(sudo blkid -p -o value -s TYPE "$pg_disk")" = "crypto_LUKS" ] || fail "the PostgreSQL disk is not LUKS"
+[ "$(sudo blkid -p -o value -s TYPE "$staging_disk")" = "crypto_LUKS" ] || fail "the work space disk is not LUKS"
+[ "$(sudo stat -c '%a %G' /var/lib/vaulty/staging)" = "770 vaulty" ] || fail "the work space is not 0770 group vaulty"
+sudo test -d /srv/vaulty-data/postgresql/17/main/base || fail "the PostgreSQL cluster is not on its disk"
 
 step "all units active, health endpoints answer"
 for unit in vaulty-web vaulty-api vaulty-worker@1 vaulty-gc vaulty-temporal postgresql@17-main caddy; do
@@ -110,6 +149,16 @@ true
 step "vaulty doctor: no findings, every unit 2.0 or better"
 sudo /opt/vaulty/current/bin/vaulty doctor || fail "vaulty doctor has findings"
 
+step "the worker measures the three disks (every five minutes)"
+samples=0
+for _ in $(seq 1 84); do
+  samples=$(sudo runuser -u postgres -- psql -d vaulty -tAc "SELECT count(DISTINCT disk) FROM vaulty.host_disk_samples" 2>/dev/null || echo 0)
+  [ "$samples" = "3" ] && break
+  sleep 5
+done
+[ "$samples" = "3" ] || { sudo journalctl -u 'vaulty-worker@*' --since "-10min" --no-pager | grep -i disk | tail -20; fail "the worker measured ${samples} of the three disks"; }
+sudo /opt/vaulty/current/bin/vaulty doctor | grep "disk: " || fail "vaulty doctor does not show the disks"
+
 step "update to a second build"
 sudo -E /opt/vaulty/current/bin/vaulty update --to 0.0.0-ci.2 || fail "the update failed"
 [ "$(readlink /opt/vaulty/current)" = "/opt/vaulty/releases/0.0.0-ci.2" ] || fail "current does not point to 0.0.0-ci.2"
@@ -131,8 +180,11 @@ for user in vaulty-web vaulty-api vaulty-worker vaulty-gc vaulty-migrator; do
 done
 getent group vaulty >/dev/null && fail "group vaulty still exists"
 ls /etc/systemd/system/vaulty* >/dev/null 2>&1 && fail "Vaulty units remain"
-for path in /opt/vaulty /etc/vaulty /var/lib/vaulty /srv/vaulty-data; do
+for path in /opt/vaulty /etc/vaulty /var/lib/vaulty /srv/vaulty-data /dev/mapper/vaulty-data /dev/mapper/vaulty-staging; do
   [ -e "$path" ] && fail "$path remains"
 done
+grep -q vaulty /etc/fstab /etc/crypttab 2>/dev/null && fail "Vaulty lines remain in fstab or crypttab"
+sudo losetup -d "$pg_disk" "$staging_disk"
+sudo rm -rf /mnt/vaulty-ci-disks
 sudo docker ps -a --format '{{.Names}}' | grep -q vaulty && fail "Vaulty containers remain"
 echo; echo "INSTALLER TEST PASSED"

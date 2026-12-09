@@ -14,7 +14,7 @@ public static class CliApp
           vaulty install [--answers <file>] [--resume]        wizard and installation
           vaulty update [--check] [--to <version>] [--rollback] [--accept-format-change] [--force]
           vaulty status [--json]                              units, versions, TPM, disk, restart needed
-          vaulty doctor                                       configuration, permissions, hardening, no secrets in files, orphaned rows
+          vaulty doctor                                       configuration, permissions, hardening, no secrets in files, orphaned rows, disks
           vaulty report                                       the installation report without secrets
           vaulty secrets list | set <name> | rotate <name> | prune <name> [--keep <n>] | rekey
           vaulty master-key restore                           a new master key credential from the recovery copy
@@ -138,7 +138,13 @@ public static class CliApp
         var timeZone = AnsiConsole.Prompt(new TextPrompt<string>("Time zone of this host (IANA name, for example Europe/Brussels):")
             .DefaultValue(InstallAnswers.HostTimeZone())
             .Validate(v => InstallAnswers.IsTimeZone(v) ? ValidationResult.Success() : ValidationResult.Error("Enter a time zone such as Europe/Brussels or Etc/UTC.")));
-        var disk = AnsiConsole.Prompt(new TextPrompt<string>("Data disk for PostgreSQL (block device, or empty for the system disk):").AllowEmpty());
+        AnsiConsole.MarkupLine(Markup.Escape(DiskLayout.Explanation));
+        var empty = Candidates();
+        if (empty.Count > 0) AnsiConsole.MarkupLine(Markup.Escape("Disks on this host without a file system: " + string.Join(", ", empty)));
+        var disk = AnsiConsole.Prompt(new TextPrompt<string>($"Empty disk for PostgreSQL ({DiskLayout.Postgres.Nominal} or more, for example /dev/sdb):")
+            .Validate(v => v.StartsWith("/dev/", StringComparison.Ordinal) ? ValidationResult.Success() : ValidationResult.Error("Enter a disk such as /dev/sdb.")));
+        var stagingDisk = AnsiConsole.Prompt(new TextPrompt<string>($"Empty disk for the work space ({DiskLayout.Staging.Nominal} or more, for example /dev/sdc):")
+            .Validate(v => v.StartsWith("/dev/", StringComparison.Ordinal) && v != disk ? ValidationResult.Success() : ValidationResult.Error("Enter a second disk such as /dev/sdc.")));
         var workers = AnsiConsole.Prompt(new TextPrompt<int>("Worker instances:").DefaultValue(Tuning.DefaultWorkers(host.Vcpu))
             .Validate(n => n >= 1 && n <= host.Vcpu ? ValidationResult.Success() : ValidationResult.Error($"Between 1 and {host.Vcpu}.")));
         SmtpAnswers? smtp = null;
@@ -149,11 +155,28 @@ public static class CliApp
         }
         var answers = new InstallAnswers
         {
-            Fqdn = fqdn, AdminEmail = email, Environment = environment, TimeZone = timeZone, DataDisk = disk.Length == 0 ? null : disk, Workers = workers, Smtp = smtp,
+            Fqdn = fqdn, AdminEmail = email, Environment = environment, TimeZone = timeZone, DataDisk = disk, Workers = workers, Smtp = smtp, StagingDisk = stagingDisk,
         };
-        AnsiConsole.MarkupLine($"[bold]Summary[/]: {fqdn}, {environment}, {timeZone}, data on {(answers.DataDisk ?? "the system disk")}{(answers.DataDisk is null ? "" : " (LUKS)")}, {workers} workers, SMTP {(smtp is null ? "later" : smtp.Host)}");
+        AnsiConsole.MarkupLine(Markup.Escape($"Summary: {fqdn}, {environment}, {timeZone}, PostgreSQL on {disk} and work space on {stagingDisk} (LUKS), {workers} workers, SMTP {(smtp is null ? "later" : smtp.Host)}"));
         if (!AnsiConsole.Confirm("Install now?")) throw new InstallException("Cancelled; nothing was changed.");
         return answers;
+    }
+
+    /// <summary>Whole disks without partitions or a file system, as hints for the wizard.</summary>
+    private static List<string> Candidates()
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("lsblk", "-bndr -o NAME,TYPE,SIZE,FSTYPE") { RedirectStandardOutput = true })!;
+            var text = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            return text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split(' ')).Where(p => p.Length >= 3 && p[1] == "disk" && (p.Length == 3 || p[3].Length == 0))
+                .Select(p => $"/dev/{p[0]} ({DiskLayout.Gb(long.Parse(p[2], CultureInfo.InvariantCulture))})").ToList();
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return [];
+        }
     }
 
     private static async Task<int> UpdateAsync(string[] args, IHostShell shell, TextWriter output, CancellationToken ct)
@@ -190,7 +213,7 @@ public static class CliApp
             ["key_wrapper"] = "software key wrapper (master key on this host)",
             ["units"] = units,
             ["restart_needed"] = shell.FileExists("/var/run/reboot-required"),
-            ["disk"] = (await shell.RunAsync("df", ["-h", "--output=target,used,avail,pcent", "/", Paths.Data], cancellationToken: ct).ConfigureAwait(false)).Output.Trim(),
+            ["disk"] = (await shell.RunAsync("df", ["-h", "--output=target,used,avail,pcent", "/", Paths.Data, Paths.Staging], cancellationToken: ct).ConfigureAwait(false)).Output.Trim(),
             ["signature_verified"] = context.SignatureVerified,
         };
         if (Flag(args, "--json"))
@@ -213,6 +236,10 @@ public static class CliApp
         foreach (var (unit, score) in await Doctor.ScoresAsync(shell, context.Workers, ct).ConfigureAwait(false))
         {
             await output.WriteLineAsync($"  {unit,-32} exposure {score.ToString("0.0", CultureInfo.InvariantCulture)}").ConfigureAwait(false);
+        }
+        foreach (var (finding, line) in await Doctor.DisksAsync(shell, ct).ConfigureAwait(false))
+        {
+            if (!finding) await output.WriteLineAsync($"  {line}").ConfigureAwait(false);
         }
         foreach (var finding in findings) await output.WriteLineAsync($"  FINDING: {finding}").ConfigureAwait(false);
         await output.WriteLineAsync(findings.Count == 0 ? "No findings." : $"{findings.Count} finding(s).").ConfigureAwait(false);
@@ -352,12 +379,15 @@ public static class CliApp
             "/etc/apt/apt.conf.d/52vaulty-unattended-upgrades", "/etc/needrestart/conf.d/50-vaulty.conf", "/etc/postgresql-common/createcluster.d/50-vaulty.conf"],
             cancellationToken: ct).ConfigureAwait(false);
         await shell.RunAsync("systemctl", ["stop", "caddy"], cancellationToken: ct).ConfigureAwait(false);
-        if ((await shell.RunAsync("findmnt", ["-n", Paths.Data], cancellationToken: ct).ConfigureAwait(false)).Succeeded)
+        foreach (var disk in new[] { DiskLayout.Staging, DiskLayout.Postgres })
         {
-            await shell.RunAsync("umount", [Paths.Data], cancellationToken: ct).ConfigureAwait(false);
-            await shell.RunAsync("cryptsetup", ["close", "vaulty-data"], cancellationToken: ct).ConfigureAwait(false);
+            if ((await shell.RunAsync("findmnt", ["-n", disk.MountPoint], cancellationToken: ct).ConfigureAwait(false)).Succeeded)
+            {
+                await shell.RunAsync("umount", [disk.MountPoint], cancellationToken: ct).ConfigureAwait(false);
+            }
+            await shell.RunAsync("cryptsetup", ["close", disk.MapperName!], cancellationToken: ct).ConfigureAwait(false);
+            await shell.RunAsync("sed", ["-i", $"/{disk.MapperName}/d", "/etc/fstab", "/etc/crypttab"], cancellationToken: ct).ConfigureAwait(false);
         }
-        await shell.RunAsync("sed", ["-i", "/vaulty-data/d", "/etc/fstab", "/etc/crypttab"], cancellationToken: ct).ConfigureAwait(false);
         foreach (var directory in new[] { Paths.Etc, Paths.Lib, Paths.Data }) shell.DeleteDirectory(directory);
         foreach (var user in Paths.ServiceUsers) await shell.RunAsync("userdel", [user], cancellationToken: ct).ConfigureAwait(false);
         await shell.RunAsync("groupdel", ["vaulty"], cancellationToken: ct).ConfigureAwait(false);

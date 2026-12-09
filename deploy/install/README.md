@@ -29,6 +29,66 @@ installation logic lives in the signed CLI, not in the script.
 | Caddy | native package | 0.0.0.0:80 / 443 |
 | Temporal server + UI, Valkey | Docker Compose started by a systemd unit | 127.0.0.1 only |
 
+## Disks
+
+A new installation needs three disks, and the installer refuses to start without them:
+
+| Disk | Size | Mounted at | Holds |
+|---|---|---|---|
+| System | 64 GB | `/` | Ubuntu, `/opt/vaulty`, `/etc/vaulty` |
+| PostgreSQL | 256 GB, empty | `/srv/vaulty-data` | the database |
+| Work space | 128 GB, empty | `/var/lib/vaulty/staging` | packs being built, restore and export buffers |
+
+Name the two empty disks in the wizard or in the answers file (`disks.postgresql`, `disks.staging`). Both are
+encrypted with LUKS2 (bound to the TPM when there is one; the recovery passphrase is in the installation report),
+formatted with ext4 and mounted. The installer formats only an empty disk: a disk with partitions or a file system
+is refused, so clear it first (`wipefs -a /dev/sdX`) if everything on it may be erased.
+
+Vaulty watches the three disks every five minutes: a warning from 70 % used, a critical alert from 85 %, and a
+warning when, at the growth of the last 30 days, a disk is full within 60 days. The alerts appear in the web
+interface and go out by mail and webhook (event `host.disk`); `vaulty doctor` shows the same.
+
+### Moving to three disks
+
+A host installed before 0.2.0 keeps PostgreSQL and the work space on the system disk. Updates keep working, but
+`vaulty update` and `vaulty doctor` warn about it. To move to three disks (as root, in a quiet hour; the services are
+stopped for as long as the database copy takes):
+
+1. Add a disk of 256 GB and one of 128 GB to the host and find their names with `lsblk` (here `/dev/sdb` and
+   `/dev/sdc`). Make sure both are empty.
+2. Stop Vaulty and PostgreSQL: `systemctl stop vaulty.target postgresql@17-main`.
+3. The PostgreSQL disk: encrypt, format, copy the data and mount it in place:
+
+   ```bash
+   cryptsetup luksFormat --type luks2 --label vaulty-data /dev/sdb      # choose and keep a recovery passphrase
+   cryptsetup open /dev/sdb vaulty-data
+   mkfs.ext4 -q -L vaulty-data /dev/mapper/vaulty-data
+   mkdir -p /mnt/vaulty-data && mount /dev/mapper/vaulty-data /mnt/vaulty-data
+   rsync -aHAX /srv/vaulty-data/ /mnt/vaulty-data/
+   umount /mnt/vaulty-data
+   mv /srv/vaulty-data /srv/vaulty-data.old && mkdir -m 0755 /srv/vaulty-data
+   echo "vaulty-data UUID=$(blkid -s UUID -o value /dev/sdb) none luks,discard" >> /etc/crypttab
+   echo "/dev/mapper/vaulty-data /srv/vaulty-data ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+   mount /srv/vaulty-data
+   ```
+
+4. The work space disk: its content is temporary and is not copied:
+
+   ```bash
+   cryptsetup luksFormat --type luks2 --label vaulty-staging /dev/sdc   # the same passphrase is fine
+   cryptsetup open /dev/sdc vaulty-staging
+   mkfs.ext4 -q -L vaulty-staging /dev/mapper/vaulty-staging
+   echo "vaulty-staging UUID=$(blkid -s UUID -o value /dev/sdc) none luks,discard" >> /etc/crypttab
+   echo "/dev/mapper/vaulty-staging /var/lib/vaulty/staging ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+   mount /var/lib/vaulty/staging && chgrp vaulty /var/lib/vaulty/staging && chmod 0770 /var/lib/vaulty/staging
+   ```
+
+5. With a TPM, bind both disks to it so they open at boot without the passphrase:
+   `systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7 /dev/sdb` (and `/dev/sdc`), then add `,tpm2-device=auto` to
+   both lines in `/etc/crypttab`.
+6. Start again: `systemctl start postgresql@17-main vaulty.target`, then run `vaulty doctor`: the disk layout finding
+   is gone. Reboot once to confirm both disks open and mount by themselves, then remove `/srv/vaulty-data.old`.
+
 ## Secrets
 
 No secret is ever written to an environment file, a Compose file or `/etc/vaulty/vaulty.json`.
