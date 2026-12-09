@@ -252,3 +252,10 @@ public sealed class VaultReleasesMigration : SqlMigration
 {
     protected override string ScriptName => "0022_vault_releases";
 }
+
+[DbContext(typeof(VaultyDbContext))]
+[Migration("20261111000023_Purge")]
+public sealed class PurgeMigration : SqlMigration
+{
+    protected override string ScriptName => "0023_purge";
+}

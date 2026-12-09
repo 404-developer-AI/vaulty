@@ -194,7 +194,22 @@ public static partial class Doctor
         if (Regex.IsMatch(hba, @"(?m)^\s*\S+\s+\S+\s+\S+.*\btrust\b")) findings.Add("pg_hba.conf contains trust authentication");
         var ufw = (await shell.RunAsync("ufw", ["status"], cancellationToken: ct).ConfigureAwait(false)).Output;
         if (!ufw.Contains("Status: active", StringComparison.Ordinal)) findings.Add("the firewall (ufw) is not active");
+        findings.AddRange(await OrphansAsync(shell, ct).ConfigureAwait(false));
         return findings;
+    }
+
+    /// <summary>Rows in the database that belong to a tenant or protected object that no longer exists (identifiers and counts only).</summary>
+    public static async Task<IReadOnlyList<string>> OrphansAsync(IHostShell shell, CancellationToken ct)
+    {
+        try
+        {
+            var output = await Internal.ViaServiceAsync(shell, ["orphans"], null, ct).ConfigureAwait(false);
+            return output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(line => $"database: {line}").ToList();
+        }
+        catch (InstallException ex)
+        {
+            return [$"the database could not be checked for orphaned rows: {ex.Message}"];
+        }
     }
 
     public static async Task<IReadOnlyList<(string Unit, double Score)>> ScoresAsync(IHostShell shell, int workers, CancellationToken ct)

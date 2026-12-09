@@ -68,6 +68,12 @@ public static class Internal
                     if (password.Length > 0) await secrets.SetAsync(SmtpSettings.PasswordSecret, System.Text.Encoding.UTF8.GetBytes(password), "system:installer", ct).ConfigureAwait(false);
                     await output.WriteLineAsync("SMTP is set up; send a test message from Settings in the web interface.").ConfigureAwait(false);
                     return 0;
+                case "orphans":
+                    foreach (var orphan in await Vaulty.Infrastructure.Retention.OrphanCheck.FindAsync(dataSource, ct).ConfigureAwait(false))
+                    {
+                        await output.WriteLineAsync(orphan.ToString()).ConfigureAwait(false);
+                    }
+                    return 0;
                 case "rekey" when args.Length >= 3:
                     var fresh = Convert.FromBase64String((await Console.In.ReadToEndAsync(ct).ConfigureAwait(false)).Trim());
                     try

@@ -86,6 +86,29 @@ All notable changes to this project are documented in this file. The format foll
 - On a vault a legal hold placed in Vaulty is placed on the vault too, where it stops every pending release it covers.
 - Pending deletions (waiting for a second administrator or for the vault) are shown under "Needs attention" until they
   happen or are withdrawn. Requests, withdrawals, the vault's release, the deletion and the shredding are audited.
+- Nothing stays behind in the database. Once a deleted tenant's keys are destroyed, garbage collection removes every
+  row of it: items, chunk index, snapshots, packs, protected objects, policies, jobs, restores and exports, failures,
+  alerts, notification events and webhook deliveries, verification and garbage collection runs, Graph usage, access
+  group rules and the certificates of its app registration. Items and chunk index go in batches, each its own
+  transaction, so an interrupted purge continues at the next run. The audit log stays whole, and so does the tenant
+  row, scrubbed to a minimal record of who the tenant was and when and by whom it was deleted. The work is done by
+  database functions that check the conditions themselves (deleted, keys destroyed, no legal hold, no job running);
+  garbage collection gets no delete rights on these tables.
+- The history of the tenant's workflow runs (discovery, backups with their child workflows, restores, requested
+  deletions) is erased from Temporal before its rows go. A run that still runs is left to the namespace's retention.
+- With storage other than a vault, a deleted tenant's keys are destroyed once its backup data has ended with its
+  retention and lock: no stored pack and no readable snapshot left, and nothing else of it in storage but its key
+  files, which stay until their own lock ends. Then its rows are purged as above.
+- Once the backup data of a protected object was deleted on request and storage no longer holds any of its snapshots,
+  the rows of those snapshots go as well, with their checkpoints, the restores and exports made from them, and the
+  object's finished jobs, resolved alerts and sent events from before the deletion. The object itself stays.
+- Giving space back: after a purge the nightly garbage collection vacuums the tables the purge touched and the
+  partitions the tenant used, and rebuilds their indexes without blocking writes, only between 00:00 and 06:00 host
+  time. The size before and after is measured and written to the audit log.
+- An orphan check over every table with a tenant or protected object column: rows that point at a tenant that no
+  longer exists or was purged, or at a protected object that no longer exists. `vaulty doctor` reports them; the
+  nightly garbage collection raises a critical alert in the organization while they exist and closes it once they are
+  gone.
 
 ### Changed
 
@@ -93,6 +116,13 @@ All notable changes to this project are documented in this file. The format foll
 - The web service may now read and remove exports on the staging disk.
 - Garbage collection on a vault reads with the reader certificate (the garbage-collection certificate may only list,
   delete and shred) and lets the vault decide, from its own claims, which stored objects may go.
+
+### Fixed
+
+- Garbage collection of a tenant that never had a snapshot no longer tries to create a data key, which its role may
+  not do; it now has nothing to read and ends at once.
+- The garbage collection activity reports its progress to Temporal, so a long run is no longer stopped after 30
+  seconds without a heartbeat.
 
 ## [0.1.0] - 2026-12-08
 

@@ -340,6 +340,13 @@ public sealed class VaultDeletionTests(PostgresDatabase db) : IClassFixture<Post
         // No copy of the wrapped key was ever outside the key volume, so a snapshot of the data volume holds none.
         Assert.DoesNotContain(dataVolume, bytes => System.Text.Encoding.UTF8.GetString(bytes).Contains("wrapped_key", StringComparison.Ordinal));
 
+        // Its database rows went in the same run: only the minimal record of the tenant is left.
+        Assert.True(run.TenantPurged, run.Note);
+        Assert.NotNull(await owner.ExecuteScalarAsync<DateTime?>("SELECT purged_at FROM vaulty.tenants WHERE id = @tenant", new { tenant }));
+        Assert.Equal(0, await owner.ExecuteScalarAsync<int>("SELECT count(*) FROM vaulty.snapshots WHERE tenant_id = @tenant", new { tenant }));
+        Assert.Equal(0, await owner.ExecuteScalarAsync<int>("SELECT count(*) FROM vaulty.items WHERE tenant_id = @tenant", new { tenant }));
+        Assert.Equal(0, await owner.ExecuteScalarAsync<int>("SELECT count(*) FROM vaulty.protected_objects WHERE tenant_id = @tenant", new { tenant }));
+
         // A later run touches nothing and never makes a new key.
         var again = await test.Collector().RunAsync(history.Org, tenant, dryRun: false);
         Assert.False(again.KeysShredded);
@@ -347,7 +354,7 @@ public sealed class VaultDeletionTests(PostgresDatabase db) : IClassFixture<Post
 
         Assert.Equal(
             ["tenant.deletion_requested", "tenant.deletion_confirmed", "tenant.deletion_withdrawn", "tenant.deletion_requested", "tenant.deletion_confirmed",
-                "tenant.released", "tenant.keys_shredded"],
+                "tenant.released", "tenant.keys_shredded", "tenant.purged"],
             await AuditAsync(owner, "tenant.", $"tenant:{tenant}"));
     }
 }

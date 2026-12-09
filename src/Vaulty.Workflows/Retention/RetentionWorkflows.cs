@@ -97,29 +97,67 @@ public sealed class GcSweepWorkflow
             packs += report.PacksDeleted;
             bytes += report.BytesDeleted;
         }
+        // After every tenant: look for rows nothing owns any more, then give back the space of what was purged (the sweep
+        // runs at night; the reclaimer itself also keeps to its window).
+        await Workflow.ExecuteActivityAsync((GcActivities a) => a.CheckOrphansAsync(), ActivityPolicies.Maintenance(TimeSpan.FromHours(1)));
+        await Workflow.ExecuteActivityAsync((GcActivities a) => a.ReclaimSpaceAsync(), ActivityPolicies.Maintenance(TimeSpan.FromHours(4)));
         return new GcSummary(tenants.Count, refused, packs, bytes);
     }
 }
 
-public sealed class GcActivities(NpgsqlDataSource dataSource, GarbageCollector collector, ILogger<GcActivities> logger)
+public sealed class GcActivities(NpgsqlDataSource dataSource, GarbageCollector collector, SpaceReclaimer reclaimer, TimeProvider clock, ILogger<GcActivities> logger)
 {
     [Activity("GcTenants")]
-    public Task<List<TenantTarget>> TenantsAsync() => VerificationActivities.AllTenantsAsync(dataSource, "true");
+    public Task<List<TenantTarget>> TenantsAsync() => VerificationActivities.AllTenantsAsync(dataSource, "t.purged_at IS NULL");
 
     [Activity("GcCollect")]
     public async Task<GcReport> CollectAsync(TenantTarget tenant)
     {
         ArgumentNullException.ThrowIfNull(tenant);
-        var ct = ActivityExecutionContext.Current.CancellationToken;
-        var dry = await collector.RunAsync(tenant.OrganizationId, tenant.TenantId, dryRun: true, ct);
+        var context = ActivityExecutionContext.Current;
+        var ct = context.CancellationToken;
+        var dry = await collector.RunAsync(tenant.OrganizationId, tenant.TenantId, dryRun: true, ct, () => context.Heartbeat());
         if (dry.State != "succeeded")
         {
             logger.LogWarning("Garbage collection of tenant {TenantId} refused: {Reason}", tenant.TenantId, dry.Reason);
             return dry;
         }
-        // A released tenant on a vault always gets a real run: it may still wait for the shredding of its keys.
-        if (dry.PacksDeleted == 0 && dry.SnapshotsExpired == 0 && dry.ManifestsDeleted == 0 && dry.ObjectsDeleted == 0 && !dry.TenantReleased) return dry;
-        return await collector.RunAsync(tenant.OrganizationId, tenant.TenantId, dryRun: false, ct);
+        // A released tenant on a vault always gets a real run: it may still wait for the shredding of its keys. So does a
+        // deleted tenant, and a tenant with database rows to purge.
+        if (dry.PacksDeleted == 0 && dry.SnapshotsExpired == 0 && dry.ManifestsDeleted == 0 && dry.ObjectsDeleted == 0 && !dry.TenantReleased && !dry.PurgeDue)
+        {
+            return dry;
+        }
+        var report = await collector.RunAsync(tenant.OrganizationId, tenant.TenantId, dryRun: false, ct, () => context.Heartbeat());
+        if (report.TenantPurged) logger.LogInformation("Tenant {TenantId} purged from the database: {Rows} rows", tenant.TenantId, report.RowsPurged);
+        return report;
+    }
+
+    /// <summary>The orphan check over every table; raises or closes the alert per organization.</summary>
+    [Activity("GcCheckOrphans")]
+    public async Task<int> CheckOrphansAsync()
+    {
+        var context = ActivityExecutionContext.Current;
+        using var heartbeat = new Timer(_ => context.Heartbeat(), null, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+        var orphans = await OrphanCheck.FindAsync(dataSource, context.CancellationToken);
+        foreach (var orphan in orphans) logger.LogError("Orphaned rows in the database: {Orphan}", orphan);
+        await OrphanCheck.AlertAsync(dataSource, orphans, clock, context.CancellationToken);
+        return orphans.Count;
+    }
+
+    /// <summary>Gives back the space of purged rows, inside the reclaim window.</summary>
+    [Activity("GcReclaimSpace")]
+    public async Task<SpaceReclaimReport> ReclaimSpaceAsync()
+    {
+        var context = ActivityExecutionContext.Current;
+        using var heartbeat = new Timer(_ => context.Heartbeat(), null, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+        var report = await reclaimer.RunAsync(() => context.Heartbeat(), context.CancellationToken);
+        if (report.State == "succeeded")
+        {
+            logger.LogInformation("Space given back for {Tenants} tenant(s): {Before} to {After} ({Relations} tables)", report.Tenants,
+                SpaceReclaimer.Format(report.BytesBefore), SpaceReclaimer.Format(report.BytesAfter), report.Relations);
+        }
+        return report;
     }
 
     /// <summary>Protected objects of the tenant whose backup data is due to be deleted and is not deleted yet.</summary>

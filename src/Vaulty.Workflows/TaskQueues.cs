@@ -59,6 +59,17 @@ public static class ActivityPolicies
     };
 
     /// <summary>
+    /// For long database maintenance (the orphan check, giving space back): the activity heartbeats while it works, and a
+    /// failure is retried a few times only; the next nightly run tries again.
+    /// </summary>
+    public static ActivityOptions Maintenance(TimeSpan startToClose) => new()
+    {
+        StartToCloseTimeout = startToClose,
+        HeartbeatTimeout = TimeSpan.FromMinutes(1),
+        RetryPolicy = new RetryPolicy { InitialInterval = TimeSpan.FromMinutes(1), MaximumInterval = TimeSpan.FromMinutes(10), MaximumAttempts = 3 },
+    };
+
+    /// <summary>
     /// Thrown by an activity that was throttled: the next attempt waits exactly <paramref name="retryAfter"/> instead of
     /// the policy's backoff.
     /// </summary>

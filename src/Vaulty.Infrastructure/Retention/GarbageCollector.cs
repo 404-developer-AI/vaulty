@@ -30,10 +30,14 @@ public sealed record GcOptions
 /// <param name="TenantReleased">A leaving tenant that the vault released in this run, or would be purged.</param>
 /// <param name="KeysShredded">The tenant's keys were destroyed in this run.</param>
 /// <param name="Note">What still waits, such as the vault's key helper.</param>
+/// <param name="RowsPurged">Database rows of a purged tenant or of deleted snapshots removed in this run.</param>
+/// <param name="TenantPurged">The tenant's rows are gone now; only its minimal record and its audit log remain.</param>
+/// <param name="PurgeDue">In a dry run: a real run has database rows to purge, or may have.</param>
 public sealed record GcReport(
     Guid RunId, bool DryRun, string State, string? Reason, int SnapshotsExpired, int LiveSnapshots, int PacksDeleted, long BytesDeleted,
     int PacksWaitingForLock, int PacksLocked, int ManifestsDeleted, int ItemRowsDeleted, long TenantBytes, IReadOnlyList<string> SampleKeys,
-    int ObjectsDeleted = 0, bool TenantReleased = false, bool KeysShredded = false, string? Note = null);
+    int ObjectsDeleted = 0, bool TenantReleased = false, bool KeysShredded = false, string? Note = null, long RowsPurged = 0, bool TenantPurged = false,
+    bool PurgeDue = false);
 
 /// <summary>
 /// Garbage collection of one tenant, mark and sweep. Mark: snapshots outside retention (never under legal hold, and never
@@ -49,14 +53,20 @@ public sealed record GcReport(
 /// On a vault the vault has the last word: it reads with the reader certificate, a requested deletion of a protected object
 /// waits until the vault has released it (or its retention has ended), and a leaving tenant is only purged once the vault
 /// has released it. Then everything of the tenant is removed and its keys are destroyed, in the database and on the vault
-/// (crypto-shredding); a shredded tenant is never touched again.
+/// (crypto-shredding).
+/// With other storage a deleted tenant's data goes as its retention and lock end; once storage holds nothing of it but
+/// its key files, its keys are destroyed in the database too.
+/// Once its keys are destroyed the database rows of a tenant are purged, with the history of its workflow runs (see
+/// <see cref="DatabasePurge"/>); a purged tenant is never touched again. The rows of the snapshots of a protected object
+/// whose backup data was deleted on request go once storage no longer holds any of them.
 /// </summary>
 public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage storage, TenantKeyProvider keys, TimeProvider clock, GcOptions? options = null,
-    IVaultControl? vault = null)
+    IVaultControl? vault = null, IWorkflowHistory? workflows = null)
 {
     private readonly GcOptions _options = options ?? new GcOptions();
+    private readonly DatabasePurge _purge = new(dataSource, workflows);
 
-    public async Task<GcReport> RunAsync(Guid organizationId, Guid tenantId, bool dryRun, CancellationToken cancellationToken = default)
+    public async Task<GcReport> RunAsync(Guid organizationId, Guid tenantId, bool dryRun, CancellationToken cancellationToken = default, Action? heartbeat = null)
     {
         var runId = Guid.CreateVersion7();
         var now = clock.GetUtcNow();
@@ -64,10 +74,13 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         var readStore = await storage.ReadStoreAsync(cancellationToken).ConfigureAwait(false);
         var onVault = vault is not null && await vault.IsVaultAsync(cancellationToken).ConfigureAwait(false);
         var tenantRow = await TenantRowAsync(organizationId, tenantId, cancellationToken).ConfigureAwait(false);
+        if (tenantRow.PurgedAt is not null) return new GcReport(runId, dryRun, "succeeded", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, []);
         if (tenantRow.ShreddedAt is not null)
         {
-            // Nothing of a shredded tenant can be read; there is nothing left to collect.
-            return new GcReport(runId, dryRun, "succeeded", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, []);
+            // Nothing of a shredded tenant can be read; there is nothing left to collect but its database rows.
+            if (dryRun || tenantRow.Held) return new GcReport(runId, dryRun, "succeeded", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], PurgeDue: !tenantRow.Held);
+            var purge = await _purge.PurgeTenantAsync(organizationId, tenantId, runId, heartbeat, cancellationToken).ConfigureAwait(false);
+            return new GcReport(runId, dryRun, "succeeded", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], Note: purge.Note, RowsPurged: purge.Rows, TenantPurged: purge.Purged);
         }
         await using (var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false))
         {
@@ -136,6 +149,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             foreach (var pack in deletable)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                heartbeat?.Invoke();
                 try
                 {
                     // The index file first: a pack without index file is found by a rebuild, an index file without pack is not.
@@ -214,15 +228,92 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
 
         var shredded = false;
         string? note = null;
+        var deletedTenant = tenantRow is { State: "deleted", Held: false };
         if (releasedTenant && !dryRun)
         {
             (shredded, note) = await PurgeAndShredAsync(store, organizationId, tenantId, runId, cancellationToken).ConfigureAwait(false);
         }
+        else if (deletedTenant && !dryRun)
+        {
+            (shredded, note) = await ShredWhenEmptyAsync(store, readStore, onVault, organizationId, tenantId, runId, cancellationToken).ConfigureAwait(false);
+        }
+        PurgeResult rowPurge;
+        if (shredded)
+        {
+            rowPurge = await _purge.PurgeTenantAsync(organizationId, tenantId, runId, heartbeat, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            heartbeat?.Invoke();
+            rowPurge = await _purge.PurgeObjectsAsync(organizationId, tenantId, readStore, runId, dryRun, cancellationToken).ConfigureAwait(false);
+        }
+        if (rowPurge.Note is not null) note = note is null ? rowPurge.Note : $"{note} {rowPurge.Note}";
+        // In a dry run the object purge only says whether it has rows to remove.
+        var tenantPurged = !dryRun && rowPurge.Purged;
         var report = new GcReport(runId, dryRun, "succeeded", null, plan.ExpiredSnapshots.Count, plan.LiveSnapshots, dryRun ? deletable.Count : packsDeleted,
             dryRun ? deletableBytes : bytesDeleted, plan.DeadPacks.Count - deletable.Count, locked, dryRun ? plan.DeadManifestKeys.Count : manifestsDeleted, itemRows,
-            plan.TenantBytes, deletable.Take(20).Select(p => p.ObjectKey).ToList(), plan.Purged.Count, tenantReleasedNow || releasedTenant, shredded, note);
-        await FinishAsync(organizationId, report, cancellationToken).ConfigureAwait(false);
+            plan.TenantBytes, deletable.Take(20).Select(p => p.ObjectKey).ToList(), plan.Purged.Count, tenantReleasedNow || releasedTenant, shredded, note,
+            rowPurge.Rows, tenantPurged, dryRun && (deletedTenant || rowPurge.Purged));
+        // A purged tenant has no run records left to finish.
+        if (!tenantPurged) await FinishAsync(organizationId, report, cancellationToken).ConfigureAwait(false);
         return report;
+    }
+
+    /// <summary>
+    /// A deleted tenant whose backup data has ended (no stored pack, no snapshot that can still be read): removes what
+    /// storage still holds of it once its lock allows, then destroys its keys in the database, after which its rows are
+    /// purged. Key files stay in storage until their own lock ends; without the database key they hold nothing that opens
+    /// the data, which is gone anyway. On a vault that has not released the tenant nothing of it may be left at all, key
+    /// files included: such a tenant never stored anything.
+    /// </summary>
+    private async Task<(bool Shredded, string? Note)> ShredWhenEmptyAsync(IObjectStore store, IObjectStore readStore, bool onVault, Guid organizationId,
+        Guid tenantId, Guid runId, CancellationToken cancellationToken)
+    {
+        await using (var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false))
+        {
+            var left = await session.Connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+                """
+                SELECT EXISTS (SELECT 1 FROM vaulty.packs WHERE tenant_id = @tenantId AND state <> 'deleted')
+                    OR EXISTS (SELECT 1 FROM vaulty.snapshots WHERE tenant_id = @tenantId AND state IN ('staged', 'committed', 'partial'))
+                """, new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+            if (left) return (false, null);
+        }
+        var keysPrefix = $"tenants/{tenantId:D}/keys/";
+        var keyFiles = 0;
+        var leftovers = new List<string>();
+        await foreach (var info in readStore.ListAsync($"tenants/{tenantId:D}/", cancellationToken).ConfigureAwait(false))
+        {
+            if (info.Key.StartsWith(keysPrefix, StringComparison.Ordinal)) keyFiles++;
+            else leftovers.Add(info.Key);
+        }
+        if (onVault && (keyFiles > 0 || leftovers.Count > 0))
+        {
+            return (false, "Objects of this tenant are still on the vault; they go once the vault releases the tenant.");
+        }
+        var remaining = 0;
+        foreach (var key in leftovers)
+        {
+            try
+            {
+                await store.DeleteAsync(key, cancellationToken).ConfigureAwait(false);
+            }
+            catch (ObjectLockedException)
+            {
+                remaining++;
+            }
+        }
+        if (remaining > 0) return (false, $"{remaining} object(s) of the tenant are still locked in storage; its database rows follow once they are gone.");
+
+        await using (var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false))
+        {
+            var versions = await session.Connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                "SELECT vaulty.shred_tenant_keys(@tenantId)", new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+            await AuditLog.WriteAsync(session, "system:gc", "tenant.keys_shredded", $"tenant:{tenantId}",
+                new { run = runId, key_versions = versions, key_files_left_in_storage = keyFiles }, cancellationToken).ConfigureAwait(false);
+            await session.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        keys.Forget(tenantId);
+        return (true, null);
     }
 
     private sealed record DeadPack(Guid Id, string Hash, string ObjectKey, long Size, DateTimeOffset LockUntil);
@@ -320,6 +411,14 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             .ToList();
 
         // Manifests are shared between snapshots: only those that no live snapshot lists are removed, with their expired roots.
+        // A tenant without snapshots has nothing to read (and may have no key yet, which garbage collection cannot create).
+        var deadManifests = new HashSet<string>(StringComparer.Ordinal);
+        var expiredRoots = new List<string>();
+        if (live.Count == 0 && expired.Count == 0)
+        {
+            return new Plan(expired, 0, liveFrom, dead, deadManifests, expiredRoots, packs.Where(p => p.State == "committed").Sum(p => p.Size), running,
+                tenantDeleted, purgedObjects);
+        }
         var repositoryKeys = await keys.GetAsync(organizationId, tenantId, cancellationToken).ConfigureAwait(false);
         var reader = new RepositoryReader(store, repositoryKeys, new PostgresChunkIndex(dataSource, organizationId, tenantId));
         var liveManifests = new HashSet<string>(StringComparer.Ordinal);
@@ -328,8 +427,6 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             var root = await reader.ReadSnapshotAsync(objectId, id, cancellationToken).ConfigureAwait(false);
             foreach (var m in root.ManifestIds) liveManifests.Add(RepositoryLayout.Manifest(tenantId, Convert.ToHexStringLower(m)));
         }
-        var deadManifests = new HashSet<string>(StringComparer.Ordinal);
-        var expiredRoots = new List<string>();
         foreach (var id in expired)
         {
             var objectId = snapshots.Single(s => s.Id == id).ObjectId;
@@ -359,7 +456,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
     }
 
     /// <param name="Held">A legal hold covers the tenant or one of its protected objects.</param>
-    private sealed record TenantRow(string State, long? ReleaseId, DateTime? ReleasedAt, DateTime? ShreddedAt, bool Held);
+    private sealed record TenantRow(string State, long? ReleaseId, DateTime? ReleasedAt, DateTime? ShreddedAt, bool Held, DateTime? PurgedAt);
 
     private async Task<TenantRow> TenantRowAsync(Guid organizationId, Guid tenantId, CancellationToken cancellationToken)
     {
@@ -367,7 +464,8 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         return await session.Connection.QuerySingleAsync<TenantRow>(new CommandDefinition(
             """
             SELECT t.state, t.deletion_release_id AS release_id, t.deletion_released_at AS released_at, t.keys_shredded_at AS shredded_at,
-                   (t.legal_hold OR EXISTS (SELECT 1 FROM vaulty.protected_objects o WHERE o.tenant_id = t.id AND o.legal_hold)) AS held
+                   (t.legal_hold OR EXISTS (SELECT 1 FROM vaulty.protected_objects o WHERE o.tenant_id = t.id AND o.legal_hold)) AS held,
+                   t.purged_at
               FROM vaulty.tenants t WHERE t.id = @tenantId
             """, new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
     }

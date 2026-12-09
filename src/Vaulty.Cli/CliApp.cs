@@ -14,7 +14,7 @@ public static class CliApp
           vaulty install [--answers <file>] [--resume]        wizard and installation
           vaulty update [--check] [--to <version>] [--rollback] [--accept-format-change] [--force]
           vaulty status [--json]                              units, versions, TPM, disk, restart needed
-          vaulty doctor                                       configuration, permissions, hardening, no secrets in files
+          vaulty doctor                                       configuration, permissions, hardening, no secrets in files, orphaned rows
           vaulty report                                       the installation report without secrets
           vaulty secrets list | set <name> | rotate <name> | prune <name> [--keep <n>] | rekey
           vaulty master-key restore                           a new master key credential from the recovery copy

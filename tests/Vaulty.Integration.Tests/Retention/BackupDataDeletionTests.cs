@@ -243,7 +243,7 @@ public sealed class BackupDataDeletionWorkflowTests(Vaulty.Integration.Tests.Tem
         Assert.True(await new BackupDataService(api, new PlatformSettings(api), history.Clock).RequestDeletionAsync(admin, true, history.Tenant, [objectId], null));
 
         var queue = $"gc-{Guid.NewGuid():N}";
-        var activities = new Vaulty.Workflows.Retention.GcActivities(history.Gc, history.Collector(),
+        var activities = new Vaulty.Workflows.Retention.GcActivities(history.Gc, history.Collector(), new SpaceReclaimer(history.Gc, history.Clock), history.Clock,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<Vaulty.Workflows.Retention.GcActivities>.Instance);
         using var worker = new Temporalio.Worker.TemporalWorker(fixture.Server.Client, new Temporalio.Worker.TemporalWorkerOptions(queue)
             .AddAllActivities(activities).AddWorkflow<Vaulty.Workflows.Retention.BackupDataDeletionWorkflow>());
@@ -257,5 +257,8 @@ public sealed class BackupDataDeletionWorkflowTests(Vaulty.Integration.Tests.Tem
         });
         Assert.NotNull(await owner.ExecuteScalarAsync<DateTime?>("SELECT data_deleted_at FROM vaulty.protected_objects WHERE id = @objectId", new { objectId }));
         Assert.DoesNotContain(history.Store.Keys, k => k.Contains("/packs/", StringComparison.Ordinal));
+        // Nothing of the deleted snapshots stays behind in the database either.
+        Assert.Equal(0, await owner.ExecuteScalarAsync<int>("SELECT count(*) FROM vaulty.snapshots WHERE protected_object_id = @objectId", new { objectId }));
+        Assert.Equal(0, await owner.ExecuteScalarAsync<int>("SELECT count(*) FROM vaulty.items WHERE protected_object_id = @objectId", new { objectId }));
     }
 }

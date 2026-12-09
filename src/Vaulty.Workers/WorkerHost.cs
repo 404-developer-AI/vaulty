@@ -166,6 +166,9 @@ public static class WorkerHost
             builder.Services.AddSingleton<Vaulty.Infrastructure.Storage.IVaultControl, Vaulty.Infrastructure.Storage.VaultControl>();
             builder.Services.AddSingleton(new Vaulty.Infrastructure.Retention.VerificationOptions());
             builder.Services.AddSingleton(new Vaulty.Infrastructure.Retention.GcOptions());
+            builder.Services.AddSingleton<Vaulty.Infrastructure.Retention.IWorkflowHistory, Vaulty.Workflows.Retention.TemporalWorkflowHistory>();
+            builder.Services.AddSingleton(new Vaulty.Infrastructure.Retention.ReclaimOptions());
+            builder.Services.AddSingleton<Vaulty.Infrastructure.Retention.SpaceReclaimer>();
             builder.Services.AddSingleton<Vaulty.Infrastructure.Retention.VerificationService>();
             builder.Services.AddSingleton<Vaulty.Infrastructure.Retention.GarbageCollector>();
             builder.Services.AddSingleton<Vaulty.Infrastructure.Retention.TenantDeletion>();

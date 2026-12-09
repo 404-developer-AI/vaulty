@@ -419,6 +419,22 @@ public sealed class CliTests
     }
 
     [Fact]
+    public async Task Doctor_reports_orphaned_database_rows_and_a_database_it_cannot_check()
+    {
+        var host = await InstalledAsync();
+        host.Script = (file, args) => file == "systemd-run" && args.Contains("orphans")
+            ? new ProcessResult(0, "graph_usage_hourly.tenant_id: 1 row(s) of organization 00000000-0000-0000-0000-000000000001 point at a tenant or protected object that no longer exists\n", "")
+            : null;
+        var findings = await Doctor.CheckAsync(host, 2, CancellationToken.None);
+        Assert.Contains(findings, f => f.StartsWith("database: graph_usage_hourly.tenant_id: 1 row(s)", StringComparison.Ordinal));
+        Assert.Contains(host.Commands, c => c.File == "systemd-run" && c.Args.Contains("--uid=vaulty-web") && c.Args[^1] == "orphans");
+
+        host.Script = (file, args) => file == "systemd-run" && args.Contains("orphans") ? new ProcessResult(1, "", "connection refused") : null;
+        Assert.Contains(await Doctor.CheckAsync(host, 2, CancellationToken.None),
+            f => f.StartsWith("the database could not be checked for orphaned rows", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Uninstall_purge_needs_the_hostname_and_removes_users_units_and_data()
     {
         var host = await InstalledAsync();

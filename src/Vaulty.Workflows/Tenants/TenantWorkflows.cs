@@ -127,6 +127,8 @@ public sealed class TemporalWorkflowStarter(Func<Task<ITemporalClient>> client, 
 
     public static string RestoreWorkflowId(Guid restoreId) => $"restore-{restoreId:N}";
 
+    public static string DiscoveryWorkflowId(Guid tenantId) => $"discovery-{tenantId:N}";
+
     public async Task StartRestoreAsync(Guid organizationId, Guid tenantId, Guid restoreId, Guid jobId, bool isExport,
         CancellationToken cancellationToken = default)
     {
@@ -192,7 +194,7 @@ public sealed class TemporalWorkflowStarter(Func<Task<ITemporalClient>> client, 
         try
         {
             await temporal.StartWorkflowAsync((DiscoveryWorkflow w) => w.RunAsync(new DiscoveryInput(jobId, organizationId, tenantId)),
-                new WorkflowOptions($"discovery-{tenantId:N}", TaskQueues.Backup)
+                new WorkflowOptions(DiscoveryWorkflowId(tenantId), TaskQueues.Backup)
                 {
                     IdConflictPolicy = Temporalio.Api.Enums.V1.WorkflowIdConflictPolicy.Fail,
                     IdReusePolicy = Temporalio.Api.Enums.V1.WorkflowIdReusePolicy.AllowDuplicate,
