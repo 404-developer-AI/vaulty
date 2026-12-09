@@ -227,6 +227,11 @@ public sealed class VaultObjectStore : IObjectStore, IRetentionClaims, IDisposab
                     response.Dispose();
                     throw new ObjectStoreAccessDeniedException(key, operation);
                 }
+                if (response.StatusCode == HttpStatusCode.MisdirectedRequest)
+                {
+                    response.Dispose();
+                    throw VaultTenantUnknownException.For(key, operation);
+                }
                 return response;
             }
             catch (HttpRequestException ex) when (attempt < _maxAttempts)
@@ -285,5 +290,32 @@ public sealed class VaultObjectStore : IObjectStore, IRetentionClaims, IDisposab
             }
             base.Dispose(disposing);
         }
+    }
+}
+
+/// <summary>
+/// The vault does not hold the tenant the request was for (it answered 421) and refused it, with an alarm on its own
+/// channel. Vaulty's placement list named the wrong vault: nothing was written, read or removed.
+/// </summary>
+public sealed class VaultTenantUnknownException(Guid? tenantId, string message) : ObjectStoreException(message)
+{
+    public Guid? TenantId { get; } = tenantId;
+
+    public static VaultTenantUnknownException For(string keyOrPath, string operation)
+    {
+        var tenant = TenantIn(keyOrPath);
+        return new VaultTenantUnknownException(tenant,
+            $"The vault refused {operation}: it does not hold tenant {tenant?.ToString() ?? "(unknown)"}. The placement of this tenant in Vaulty does not match the vaults.");
+    }
+
+    /// <summary>The tenant id in a key or API path (the segment after "tenants/").</summary>
+    public static Guid? TenantIn(string? keyOrPath)
+    {
+        if (keyOrPath is null) return null;
+        var at = keyOrPath.IndexOf("tenants/", StringComparison.Ordinal);
+        if (at < 0) return null;
+        var rest = keyOrPath[(at + 8)..];
+        var end = rest.IndexOf('/');
+        return Guid.TryParse(end < 0 ? rest : rest[..end], out var tenant) ? tenant : null;
     }
 }

@@ -217,7 +217,7 @@ public sealed class MailboxActivities(NpgsqlDataSource dataSource, GraphServices
         {
             var repositoryKeys = await keys.GetAsync(input.Backup.OrganizationId, input.Backup.TenantId, ct);
             var policy = await PolicyResolver.ForObjectAsync(dataSource, input.Backup.OrganizationId, input.Backup.TenantId, input.Backup.ProtectedObjectId, ct);
-            var objectStore = await storage.WorkerStoreAsync(ct);
+            var objectStore = await storage.TenantStoreAsync(input.Backup.TenantId, ct);
             var writer = new RepositoryWriter(objectStore, repositoryKeys, new PostgresChunkIndex(dataSource, input.Backup.OrganizationId, input.Backup.TenantId),
                 new RepositoryWriterOptions { LockUntil = policy.LockUntil(clock.GetUtcNow()), PackTargetSize = 16 * 1024 * 1024 });
             var metadata = await Exchange.MetadataAsync(graphContext, input.UserId, fetch.Select(f => (f.Id, f.Type)).ToList(), ct);
@@ -326,7 +326,7 @@ public sealed class MailboxActivities(NpgsqlDataSource dataSource, GraphServices
         var backup = input.Backup;
         var repositoryKeys = await keys.GetAsync(backup.OrganizationId, backup.TenantId, context.CancellationToken);
         var policy = await PolicyResolver.ForObjectAsync(dataSource, backup.OrganizationId, backup.TenantId, backup.ProtectedObjectId, context.CancellationToken);
-        var objectStore = await storage.WorkerStoreAsync(context.CancellationToken);
+        var objectStore = await storage.TenantStoreAsync(backup.TenantId, context.CancellationToken);
         var index = new PostgresChunkIndex(dataSource, backup.OrganizationId, backup.TenantId);
         var writer = new RepositoryWriter(objectStore, repositoryKeys, index, new RepositoryWriterOptions { LockUntil = policy.LockUntil(clock.GetUtcNow()) });
         var reader = new RepositoryReader(objectStore, repositoryKeys, index);

@@ -5,7 +5,7 @@ using Vaulty.Infrastructure.Web;
 
 namespace Vaulty.Web.Account;
 
-/// <summary>The download of the vault recovery certificate: a form post (the password never appears in a URL), after a recent "Confirm it's you".</summary>
+/// <summary>The download of the vault recovery file (every vault's recovery certificate): a form post (the password never appears in a URL), after a recent "Confirm it's you".</summary>
 public static class VaultEndpoints
 {
     public const string RecoveryCertificatePath = "/settings/storage/recovery-certificate";
@@ -18,10 +18,10 @@ public static class VaultEndpoints
                 if (!VaultyWebSetup.HasFreshStepUp(context.User, clock)) return Results.Redirect("/account/confirm?returnUrl=%2Fsettings%2Fstorage");
                 try
                 {
-                    var pfx = await vaults.RecoveryCertificateAsync(password ?? "", context.RequestAborted);
-                    logs.CreateLogger("Vaulty.Storage").LogWarning("User {User} downloaded the vault recovery certificate", VaultyWebSetup.UserId(context.User));
+                    var bundle = await vaults.RecoveryBundleAsync(password ?? "", context.RequestAborted);
+                    logs.CreateLogger("Vaulty.Storage").LogWarning("User {User} downloaded the vault recovery file", VaultyWebSetup.UserId(context.User));
                     context.Response.Headers.CacheControl = "no-store";
-                    return Results.File(pfx, "application/x-pkcs12", "vaulty-vault-recovery.p12");
+                    return Results.File(bundle, "application/json", "vaulty-vault-recovery.json");
                 }
                 catch (StorageSetupException ex)
                 {

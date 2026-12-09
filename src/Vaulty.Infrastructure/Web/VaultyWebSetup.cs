@@ -130,6 +130,8 @@ public static class VaultyWebSetup
             sp.GetRequiredService<SecretCipher>(), sp.GetRequiredService<TimeProvider>()));
         services.AddSingleton<Storage.PlatformSettings>();
         services.AddSingleton<Storage.StorageClientFactory>();
+        services.AddSingleton<Storage.VaultPlacement>();
+        services.AddSingleton<Backup.VaultStores>();
         services.AddSingleton<Tenants.DedicatedAppCredentialProvider>();
         services.AddSingleton<Graph.Auth.IGraphTokenProvider>(sp =>
             new Graph.Auth.MsalGraphTokenProvider(sp.GetRequiredService<Tenants.DedicatedAppCredentialProvider>()));

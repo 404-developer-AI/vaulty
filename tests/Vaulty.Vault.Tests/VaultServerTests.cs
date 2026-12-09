@@ -21,7 +21,7 @@ public sealed class VaultServerTests
         ],
         [VaultRole.Reader] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List, VaultOperation.Status],
         [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete, VaultOperation.Shred],
-        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold],
+        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold, VaultOperation.AdmitTenant],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
     };
 
@@ -67,6 +67,8 @@ public sealed class VaultServerTests
         },
         // An unreleased tenant: an allowed call is refused with 409 and shreds nothing.
         VaultOperation.Shred => new HttpRequestMessage(HttpMethod.Post, $"v1/tenants/{Guid.NewGuid():D}/shred"),
+        // Admitting a tenant that is already known answers 200.
+        VaultOperation.AdmitTenant => new HttpRequestMessage(HttpMethod.Post, $"v1/tenants/{TenantId}"),
         _ => throw new ArgumentOutOfRangeException(nameof(operation)),
     };
 

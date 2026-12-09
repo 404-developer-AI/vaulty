@@ -60,10 +60,22 @@ public sealed record StorageSettings(
 
     public static string SecretName(StorageRole role) => $"storage.{role.ToString().ToLowerInvariant()}.secret_key";
 
-    /// <summary>Set when the storage is a paired vault (<see cref="Provider"/> "vault") instead of an S3 account.</summary>
+    /// <summary>
+    /// The one vault paired before several vaults were possible (<see cref="Provider"/> "vault"). Read for those
+    /// installations; new settings keep every vault in <see cref="Vaults"/>.
+    /// </summary>
     [JsonPropertyName("vault")] public VaultSettings? Vault { get; init; }
 
-    [JsonIgnore] public bool IsVault => Provider == VaultSettings.ProviderName && Vault is not null;
+    /// <summary>The paired vaults, in the order they were paired. Every tenant lives on one of them.</summary>
+    [JsonPropertyName("vaults")] public IReadOnlyList<VaultSettings>? Vaults { get; init; }
+
+    /// <summary>Every paired vault, also the one of settings saved before several vaults were possible.</summary>
+    [JsonIgnore] public IReadOnlyList<VaultSettings> AllVaults => Vaults is { Count: > 0 } list ? list : Vault is { } one ? [one] : [];
+
+    [JsonIgnore] public bool IsVault => Provider == VaultSettings.ProviderName && AllVaults.Count > 0;
+
+    /// <summary>The paired vault with this id, or null.</summary>
+    public VaultSettings? FindVault(Guid id) => AllVaults.FirstOrDefault(v => v.Id == id);
 
     /// <summary>A first backup can only be planned when every connection check passed.</summary>
     [JsonIgnore] public bool Ready => LastTest is { Passed: true };
@@ -85,7 +97,17 @@ public sealed record VaultSettings(
 {
     public const string ProviderName = "vault";
 
-    public static string SecretName(string vaultRole) => $"vault.{vaultRole}.certificate";
+    /// <summary>
+    /// Identifies the vault in Vaulty (the placement of tenants refers to it). All zeroes for the one vault paired before
+    /// several vaults were possible; every later pairing gets its own id.
+    /// </summary>
+    [JsonPropertyName("id")] public Guid Id { get; init; }
+
+    /// <summary>The name of the secret with Vaulty's client certificate for one vault role on this vault.</summary>
+    public string SecretName(string vaultRole) => Id == Guid.Empty ? $"vault.{vaultRole}.certificate" : $"vault.{Id:N}.{vaultRole}.certificate";
+
+    /// <summary>A short label for the portal: the vault's own name and its address.</summary>
+    [JsonIgnore] public string Label => $"{ServerName} ({Address.TrimEnd('/')})";
 
     /// <summary>The vault role behind each storage identity: restores and the API read, workers write, gc deletes.</summary>
     public static string RoleOf(StorageRole role) => role switch
@@ -151,7 +173,10 @@ public sealed class StorageClientFactory(PlatformSettings settings, ISecretStore
     {
         var current = await SettingsAsync(cancellationToken).ConfigureAwait(false)
                       ?? throw new InvalidOperationException("Object storage is not configured yet (Settings → Storage).");
-        if (current.IsVault) return await CreateVaultStoreAsync(current.Vault!, VaultSettings.RoleOf(role), cancellationToken).ConfigureAwait(false);
+        if (current.IsVault)
+        {
+            throw new InvalidOperationException("With vaults, every tenant has its own vault: ask for the store of a tenant (IBackupStorage.TenantStoreAsync).");
+        }
         return await CreateS3Async(role, exportBucket: false, cancellationToken).ConfigureAwait(false);
     }
 
@@ -165,8 +190,8 @@ public sealed class StorageClientFactory(PlatformSettings settings, ISecretStore
     public async Task<Vaulty.Vault.VaultConnection> VaultConnectionAsync(VaultSettings vault, string vaultRole, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(vault);
-        using var secret = await secrets.GetAsync(VaultSettings.SecretName(vaultRole), cancellationToken).ConfigureAwait(false)
-                           ?? throw new InvalidOperationException($"The {vaultRole} certificate for the vault is missing; pair the vault again.");
+        using var secret = await secrets.GetAsync(vault.SecretName(vaultRole), cancellationToken).ConfigureAwait(false)
+                           ?? throw new InvalidOperationException($"The {vaultRole} certificate for the vault {vault.Label} is missing; pair the vault again.");
         var certificate = Vaulty.Vault.VaultClientCertificates.Import(secret.Reveal());
         return new Vaulty.Vault.VaultConnection(new Uri(vault.Address), vault.ServerThumbprint, certificate);
     }

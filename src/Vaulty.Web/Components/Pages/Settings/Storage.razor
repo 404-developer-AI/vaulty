@@ -5,6 +5,7 @@
 @inject PlatformSettings Settings
 @inject StorageSetupAssistant Assistant
 @inject VaultSetup Vaults
+@inject VaultPlacement Placement
 @inject ISecretStore Secrets
 @inject NavigationManager Navigation
 @inject TimeProvider Clock
@@ -38,17 +39,35 @@
 
 @if (_settings is { IsVault: true } paired)
 {
-    <Section Title="Current configuration">
+    <Section Title="Vaults">
+        <p class="vy-muted">
+            Every tenant lives entirely on one vault. A new tenant goes to the vault with the most free space; a vault that is
+            @Pct(VaultPlacementRules.NoNewTenantsAt) full takes no new tenants, from @Pct(VaultPlacementRules.MoveAt) its tenants should move, and from
+            @Pct(VaultPlacementRules.AddVaultAt) Vaulty asks for another vault. Each vault keeps its own list of the tenants it holds and refuses every other.
+        </p>
         <MudSimpleTable Dense="true" Elevation="0">
+            <thead><tr><th>Vault</th><th>Address</th><th>Capacity</th><th>New tenants</th><th>Tenants</th><th>Paired</th></tr></thead>
             <tbody>
-                <tr><td>Storage</td><td>Vaulty Vault @paired.Vault!.ServerName (immutable: add-only objects, kept by retention claims)</td></tr>
-                <tr><td>Address</td><td>@paired.Vault.Address</td></tr>
-                <tr><td>Vault certificate</td><td><code>@paired.Vault.ServerThumbprint</code></td></tr>
-                <tr><td>Paired</td><td>@paired.Vault.PairedAt.ToString("d MMM yyyy, HH:mm", System.Globalization.CultureInfo.InvariantCulture) UTC</td></tr>
-                <tr><td>Key protection</td><td>Software key wrapper</td></tr>
-                @foreach (var (role, thumbprint) in paired.Vault.Certificates)
+                @foreach (var v in paired.AllVaults)
                 {
-                    <tr><td>@VaultRoleLabel(role)</td><td><code>@thumbprint[..16]…</code></td></tr>
+                    var capacity = _capacities.FirstOrDefault(c => c.Vault.Id == v.Id);
+                    <tr>
+                        <td><MudLink OnClick="@(() => SelectVaultAsync(v.Id))">@v.ServerName</MudLink></td>
+                        <td>@v.Address.TrimEnd('/')</td>
+                        <td>
+                            @if (capacity is null) { <span class="vy-muted">…</span> }
+                            else if (!capacity.Reachable) { <span class="vy-status failed">Cannot be reached</span> }
+                            else { <span>@Size(capacity.TotalBytes - capacity.FreeBytes) of @Size(capacity.TotalBytes) (@Pct(capacity.UsedFraction)), @Size(capacity.FreeBytes) free</span> }
+                        </td>
+                        <td>
+                            @if (capacity is { Reachable: true })
+                            {
+                                <span class="vy-status @LevelTone(capacity.Level)">@LevelLabel(capacity.Level)</span>
+                            }
+                        </td>
+                        <td>@(capacity is { Reachable: true } ? capacity.Tenants.ToString(System.Globalization.CultureInfo.InvariantCulture) : "")</td>
+                        <td>@v.PairedAt.ToString("d MMM yyyy", System.Globalization.CultureInfo.InvariantCulture)</td>
+                    </tr>
                 }
             </tbody>
         </MudSimpleTable>
@@ -61,7 +80,8 @@
             {
                 <span class="vy-status failed">Backups cannot be planned until every check passes</span>
             }
-            <MudButton Class="ml-2" Variant="Variant.Outlined" Disabled="_busy" OnClick="TestAsync">Test the connection</MudButton>
+            <MudButton Class="ml-2" Variant="Variant.Outlined" Disabled="_busy" OnClick="TestAsync">Test every vault</MudButton>
+            <MudButton Class="ml-2" Variant="Variant.Text" Disabled="_busy" OnClick="LoadCapacitiesAsync">Refresh</MudButton>
         </div>
         @if (paired.LastTest is { } vaultTest)
         {
@@ -80,7 +100,22 @@
             </MudSimpleTable>
         }
     </Section>
-    <Section Title="Vault status">
+    @if (paired.FindVault(_selectedVault) is { } selected)
+    {
+    <Section Title="@($"Vault {selected.ServerName}")">
+        <MudSimpleTable Dense="true" Elevation="0">
+            <tbody>
+                <tr><td>Storage</td><td>Vaulty Vault (immutable: add-only objects, kept by retention claims)</td></tr>
+                <tr><td>Address</td><td>@selected.Address</td></tr>
+                <tr><td>Vault certificate</td><td><code>@selected.ServerThumbprint</code></td></tr>
+                <tr><td>Paired</td><td>@selected.PairedAt.ToString("d MMM yyyy, HH:mm", System.Globalization.CultureInfo.InvariantCulture) UTC</td></tr>
+                <tr><td>Key protection</td><td>Software key wrapper</td></tr>
+                @foreach (var (role, thumbprint) in selected.Certificates)
+                {
+                    <tr><td>@VaultRoleLabel(role)</td><td><code>@thumbprint[..16]…</code></td></tr>
+                }
+            </tbody>
+        </MudSimpleTable>
         @if (_overviewError is { } error)
         {
             <Notice Tone="error" Title="The vault does not answer">@error</Notice>
@@ -89,11 +124,10 @@
         {
             var st = o.Status;
             var usedPercent = st.TotalBytes > 0 ? 100.0 * (st.TotalBytes - st.FreeBytes) / st.TotalBytes : 0;
-            <MudSimpleTable Dense="true" Elevation="0">
+            <MudSimpleTable Dense="true" Elevation="0" Class="mt-3">
                 <tbody>
-                    <tr><td>Capacity</td><td>@Size(st.TotalBytes - st.FreeBytes) of @Size(st.TotalBytes) used (@usedPercent.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)%), @Size(st.FreeBytes) free
-                        @if (usedPercent >= 80) { <span class="vy-status @(usedPercent >= 90 ? "failed" : "partial") ml-2">Plan more storage</span> }</td></tr>
-                    <tr><td>Backup data</td><td>@st.Objects.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) objects, @Size(st.Bytes)</td></tr>
+                    <tr><td>Capacity</td><td>@Size(st.TotalBytes - st.FreeBytes) of @Size(st.TotalBytes) used (@usedPercent.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)%), @Size(st.FreeBytes) free</td></tr>
+                    <tr><td>Backup data</td><td>@st.Objects.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) objects, @Size(st.Bytes), @st.Tenants tenant(s)</td></tr>
                     <tr><td>Pool</td><td>
                         @if (st.Pool is { } pool)
                         {
@@ -153,19 +187,80 @@
             <p class="vy-muted">Reading the vault status…</p>
         }
     </Section>
-    <Section Title="Recovery certificate">
+    }
+    <Section Title="Placement">
         <p class="vy-muted">
-            The recovery tool reads backup data straight from the vault when this host is gone. It needs this certificate (read only: it can
-            read, list and nothing else), the vault address and certificate above, and the master key's recovery copy. Download it once, protect it
-            with a password, and keep it with the master key's recovery copy, offline.
+            Which tenant lives on which vault, as Vaulty remembers it. The vaults are the truth: the check below asks every vault which tenants it
+            holds and shows where Vaulty's list differs. Repairing makes the list follow the vaults; it never moves or removes backup data.
+        </p>
+        @if (_placements.Count == 0)
+        {
+            <p class="vy-muted">No tenant is placed yet. A tenant is placed at its first backup.</p>
+        }
+        else
+        {
+            <MudSimpleTable Dense="true" Elevation="0">
+                <thead><tr><th>Tenant</th><th>Vault</th><th>Placed</th><th>How</th></tr></thead>
+                <tbody>
+                    @foreach (var p in _placements)
+                    {
+                        <tr>
+                            <td>@p.TenantName</td>
+                            <td>@(paired.FindVault(p.VaultId)?.ServerName ?? "Not paired")</td>
+                            <td>@p.PlacedAt.ToString("d MMM yyyy", System.Globalization.CultureInfo.InvariantCulture)</td>
+                            <td>@(p.Reason == "new-tenant" ? "Most free space" : "Taken from the vault")</td>
+                        </tr>
+                    }
+                </tbody>
+            </MudSimpleTable>
+        }
+        <MudButton Class="mt-2" Variant="Variant.Outlined" Disabled="_busy" OnClick="CheckPlacementAsync">Check against the vaults</MudButton>
+        @if (_check is { } check)
+        {
+            @foreach (var u in check.Unreachable)
+            {
+                <Notice Tone="warning" Title="A vault could not be asked">@u</Notice>
+            }
+            @if (check.Mismatches.Count == 0)
+            {
+                <div class="mt-2"><span class="vy-status succeeded">The list matches the vaults</span> <span class="vy-muted ml-2">@check.Tenants tenant(s) checked</span></div>
+            }
+            else
+            {
+                <MudSimpleTable Dense="true" Elevation="0" Class="mt-3">
+                    <thead><tr><th>Tenant</th><th>Vaulty's list</th><th>Held by</th><th>Difference</th></tr></thead>
+                    <tbody>
+                        @foreach (var m in check.Mismatches)
+                        {
+                            <tr>
+                                <td>@m.TenantName</td>
+                                <td>@(m.ListedVault is { } l ? paired.FindVault(l)?.ServerName ?? "A vault that is not paired" : "Nothing")</td>
+                                <td>@(m.HeldBy.Count == 0 ? "No vault" : string.Join(", ", m.HeldBy.Select(h => paired.FindVault(h)?.ServerName ?? h.ToString())))</td>
+                                <td><span class="vy-status @(m.Repairable ? "partial" : "failed")">@MismatchLabel(m.Problem)</span></td>
+                            </tr>
+                        }
+                    </tbody>
+                </MudSimpleTable>
+                @if (check.Mismatches.Any(m => m.Repairable))
+                {
+                    <MudButton Class="mt-2" Variant="Variant.Filled" Color="Color.Primary" Disabled="_busy" OnClick="RepairPlacementAsync">Make the list follow the vaults</MudButton>
+                }
+            }
+        }
+    </Section>
+    <Section Title="Recovery file">
+        <p class="vy-muted">
+            The recovery tool reads backup data straight from the vaults when this host is gone. It needs this file (one read-only certificate per vault:
+            it can read, list and nothing else, with each vault's address and certificate), and the master key's recovery copy. Download it again after
+            pairing another vault, protect it with a password, and keep it with the master key's recovery copy, offline.
         </p>
         <form method="post" action="@Vaulty.Web.Account.VaultEndpoints.RecoveryCertificatePath" data-enhance="false" style="max-width: 420px">
             <AntiforgeryToken />
             <div class="vy-field">
-                <label for="recovery-password">Password for the file</label>
+                <label for="recovery-password">Password for the certificates</label>
                 <input id="recovery-password" type="password" name="password" minlength="12" required autocomplete="new-password" />
             </div>
-            <button class="vy-button secondary" type="submit">Download the recovery certificate</button>
+            <button class="vy-button secondary" type="submit">Download the recovery file</button>
         </form>
     </Section>
 }
@@ -217,13 +312,17 @@ else if (_settings is { } current)
     </Section>
 }
 <MudTabs Elevation="0" Outlined="true" Rounded="true" Class="mb-4 vy-section" ApplyEffectsToContainer="false">
-    <MudTabPanel Text="Pair a vault">
+    <MudTabPanel Text="@(_settings is { IsVault: true } ? "Pair another vault" : "Pair a vault")">
         <div class="pa-4">
             <p class="vy-muted">
                 Store backups on your own Vaulty Vault. On the vault console, run <code>vaulty-vault pair</code>: it shows a one-time code that is valid for
                 15 minutes. Enter the vault's address and that code here. Vaulty and the vault prove to each other that they know the code, exchange
                 one certificate per role, and Vaulty tests every role. With a wrong or expired code nothing is paired or stored.
             </p>
+            @if (_settings is { IsVault: true } withVaults)
+            {
+                <Notice Tone="neutral" Title="@($"Add a vault to the {withVaults.AllVaults.Count} paired")">Tenants that are already placed stay on their vault. New tenants go to the vault with the most free space.</Notice>
+            }
             @if (_settings is { IsVault: false })
             {
                 <Notice Tone="warning" Title="This replaces the current storage">Backups already stored in the current buckets are not moved to the vault and can no longer be restored from Vaulty after the switch.</Notice>
@@ -342,9 +441,86 @@ else if (_settings is { } current)
     private bool _replaceConfirmed;
     private VaultOverview? _overview;
     private string? _overviewError;
+    private Guid _selectedVault;
+    private Guid _organizationId;
+    private IReadOnlyList<VaultCapacity> _capacities = [];
+    private IReadOnlyList<TenantPlacement> _placements = [];
+    private PlacementCheck? _check;
+
+    private static string Pct(double fraction) => (fraction * 100).ToString("0", System.Globalization.CultureInfo.InvariantCulture) + " %";
+
+    private static string LevelLabel(VaultFillLevel level) => level switch
+    {
+        VaultFillLevel.Accepting => "Takes new tenants",
+        VaultFillLevel.Full => "Full: no new tenants",
+        VaultFillLevel.Move => "Tenants should move",
+        _ => "Add a vault",
+    };
+
+    private static string LevelTone(VaultFillLevel level) => level switch
+    {
+        VaultFillLevel.Accepting => "succeeded",
+        VaultFillLevel.Full => "neutral",
+        VaultFillLevel.Move => "partial",
+        _ => "failed",
+    };
+
+    private static string MismatchLabel(string problem) => problem switch
+    {
+        "missing" => "Missing from the list",
+        "wrong-vault" => "The list names another vault",
+        "unknown-vault" => "The list names a vault that is not paired",
+        "several-vaults" => "Held by several vaults",
+        "not-admitted" => "Listed, but the vault does not hold it (no backups yet)",
+        _ => "Backups in Vaulty, but no vault holds it",
+    };
+
+    private async Task SelectVaultAsync(Guid id)
+    {
+        _selectedVault = id;
+        _overview = null;
+        await LoadOverviewAsync();
+    }
+
+    private async Task LoadCapacitiesAsync()
+    {
+        if (_settings is not { IsVault: true }) return;
+        _capacities = await Placement.CapacitiesAsync();
+        _placements = await Placement.ListAsync(_organizationId);
+    }
+
+    private async Task CheckPlacementAsync()
+    {
+        _busy = true;
+        try
+        {
+            _check = await Placement.CheckAsync(_organizationId);
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task RepairPlacementAsync()
+    {
+        if (!await ConfirmedAsync()) return;
+        _busy = true;
+        try
+        {
+            var repaired = await Placement.RepairAsync(_organizationId, _actor);
+            Snackbar.Add($"The placement of {repaired} tenant(s) now follows the vaults.", Severity.Success);
+            _check = await Placement.CheckAsync(_organizationId);
+            _placements = await Placement.ListAsync(_organizationId);
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
 
     private string Lede => _settings is { IsVault: true }
-        ? "Backups are stored on your own Vaulty Vault: objects are written once and never changed, the vault keeps every object for as long as a snapshot that uses it is retained, and releasing data sooner takes a waiting period that the vault enforces and announces through its own alarm channel."
+        ? "Backups are stored on your own Vaulty Vaults, every tenant on one of them: objects are written once and never changed, the vault keeps every object for as long as a snapshot that uses it is retained, and releasing data sooner takes a waiting period that the vault enforces and announces through its own alarm channel."
         : _settings is { ObjectLock: false }
         ? "Backups are stored in the EU in deletable storage: the backup bucket has no Object Lock, so an administrator can delete backup data under Backup data. Keys are encrypted with the software key wrapper (the key encryption key is derived from this server's master key)."
         : "Backups are stored immutably in the EU: every object is locked until its retention ends, and nobody, including Vaulty and the storage provider, can delete it earlier. Keys are encrypted with the software key wrapper (the key encryption key is derived from this server's master key).";
@@ -368,10 +544,10 @@ else if (_settings is { } current)
 
     private async Task LoadOverviewAsync()
     {
-        if (_settings is not { IsVault: true } current) return;
+        if (_settings is not { IsVault: true } current || current.FindVault(_selectedVault) is not { } vault) return;
         try
         {
-            _overview = await Vaults.OverviewAsync(current);
+            _overview = await Vaults.OverviewAsync(vault);
             _overviewError = null;
         }
         catch (Exception ex) when (ex is ObjectStoreException or HttpRequestException or InvalidOperationException or TaskCanceledException
@@ -390,6 +566,9 @@ else if (_settings is { } current)
             _settings = await Vaults.PairAsync(_vaultAddress, _pairingCode, _actor);
             Snackbar.Add(_settings.Ready ? "Paired, and every role passed the connection test." : "Paired, but not every check passed. See the results below.",
                 _settings.Ready ? Severity.Success : Severity.Warning);
+            _selectedVault = _settings.AllVaults[^1].Id;
+            _vaultAddress = null;
+            await LoadCapacitiesAsync();
             await LoadOverviewAsync();
         }
         catch (StorageSetupException ex)
@@ -413,10 +592,12 @@ else if (_settings is { } current)
     protected override async Task OnInitializedAsync()
     {
         _actor = $"user:{VaultyWebSetup.UserId((await AuthenticationState).User)}";
+        _organizationId = VaultyWebSetup.OrganizationId((await AuthenticationState).User) ?? Guid.Empty;
         _settings = await Settings.GetAsync<StorageSettings>(StorageSettings.SettingKey);
         if (_settings is not null) (_region, _objectLock) = (_settings.Region, _settings.ObjectLock);
         if (_settings is { IsVault: true } && string.IsNullOrEmpty(_settings.Region)) _region = "eu-central-1";
-        _vaultAddress = _settings?.Vault?.Address;
+        if (_settings is { IsVault: true } vaults) _selectedVault = vaults.AllVaults[0].Id;
+        await LoadCapacitiesAsync();
         await LoadOverviewAsync();
     }
 
@@ -516,6 +697,7 @@ else if (_settings is { } current)
             {
                 _settings = _settings with { LastTest = await Vaults.TestAsync(_settings) };
                 await Settings.SetAsync(StorageSettings.SettingKey, _settings, _actor);
+                await LoadCapacitiesAsync();
                 await LoadOverviewAsync();
             }
             catch (StorageSetupException ex)

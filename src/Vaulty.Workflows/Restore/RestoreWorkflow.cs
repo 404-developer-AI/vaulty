@@ -148,7 +148,7 @@ public sealed class RestoreActivities(NpgsqlDataSource dataSource, GraphServices
         var repositoryKeys = await keys.GetAsync(input.OrganizationId, input.TenantId, ct);
         var items = await store.PendingAsync(restore, repositoryKeys, RestoreWorkflow.BatchSize, ct);
         if (items.Count == 0) return 0;
-        var reader = new RepositoryReader(await storage.WorkerStoreAsync(ct), repositoryKeys, new PostgresChunkIndex(dataSource, input.OrganizationId, input.TenantId));
+        var reader = new RepositoryReader(await storage.TenantReadStoreAsync(input.TenantId, ct), repositoryKeys, new PostgresChunkIndex(dataSource, input.OrganizationId, input.TenantId));
         var source = await store.TargetAsync(input.OrganizationId, restore.ProtectedObjectId, ct);
         var target = restore.TargetObjectId is { } other ? await store.TargetAsync(input.OrganizationId, other, ct) : source;
         var graphContext = new GraphRequestContext(input.TenantId, Workload: source.Kind == "drive" ? "drive" : "exchange");
@@ -184,7 +184,7 @@ public sealed class RestoreActivities(NpgsqlDataSource dataSource, GraphServices
         var ct = context.CancellationToken;
         var restore = await store.GetAsync(input.OrganizationId, input.RestoreId, ct);
         var repositoryKeys = await keys.GetAsync(input.OrganizationId, input.TenantId, ct);
-        var reader = new RepositoryReader(await storage.WorkerStoreAsync(ct), repositoryKeys, new PostgresChunkIndex(dataSource, input.OrganizationId, input.TenantId));
+        var reader = new RepositoryReader(await storage.TenantReadStoreAsync(input.TenantId, ct), repositoryKeys, new PostgresChunkIndex(dataSource, input.OrganizationId, input.TenantId));
         var key = $"{RepositoryLayout.TenantPrefix(input.TenantId)}exports/{input.RestoreId:N}.zip";
         var uploads = await exports.UploadsAsync(ct);
         var results = new List<ItemResult>();

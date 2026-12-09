@@ -129,8 +129,10 @@ public static class WorkerHost
                     .AddWorkflow<TenantHealthWorkflow>();
                 worker.AddScopedActivities<NotificationActivities>()
                     .AddWorkflow<NotificationSweepWorkflow>()
-                    .AddWorkflow<HostDiskWatchWorkflow>();
+                    .AddWorkflow<HostDiskWatchWorkflow>()
+                    .AddWorkflow<VaultWatchWorkflow>();
                 worker.AddScopedActivities<HostDiskActivities>();
+                worker.AddScopedActivities<VaultWatchActivities>();
             }
             if (queue == TaskQueues.Restore)
             {
@@ -164,7 +166,8 @@ public static class WorkerHost
         if (settings.IsGc)
         {
             builder.Services.AddSingleton<IBackupStorage>(sp => new S3BackupStorage(
-                sp.GetRequiredService<Vaulty.Infrastructure.Storage.StorageClientFactory>(), Vaulty.Infrastructure.Storage.StorageRole.Gc));
+                sp.GetRequiredService<Vaulty.Infrastructure.Storage.StorageClientFactory>(), Vaulty.Infrastructure.Storage.StorageRole.Gc,
+                sp.GetRequiredService<VaultStores>()));
             builder.Services.AddSingleton<Vaulty.Infrastructure.Storage.IVaultControl, Vaulty.Infrastructure.Storage.VaultControl>();
             builder.Services.AddSingleton(new Vaulty.Infrastructure.Retention.VerificationOptions());
             builder.Services.AddSingleton(new Vaulty.Infrastructure.Retention.GcOptions());
@@ -178,7 +181,10 @@ public static class WorkerHost
             return builder.Build();
         }
         builder.Services.AddSingleton<BackupStore>();
-        builder.Services.AddSingleton<IBackupStorage, S3BackupStorage>();
+        builder.Services.AddSingleton<IBackupStorage>(sp => new S3BackupStorage(
+            sp.GetRequiredService<Vaulty.Infrastructure.Storage.StorageClientFactory>(), Vaulty.Infrastructure.Storage.StorageRole.Worker,
+            sp.GetRequiredService<VaultStores>()));
+        builder.Services.AddSingleton<Vaulty.Infrastructure.Storage.IVaultControl, Vaulty.Infrastructure.Storage.VaultControl>();
         builder.Services.AddSingleton<Vaulty.Infrastructure.Reporting.DashboardService>();
         builder.Services.AddSingleton<Vaulty.Infrastructure.Platform.IMailSender, Vaulty.Infrastructure.Platform.SmtpMailSender>();
         builder.Services.AddSingleton(new WebhookOptions());
@@ -232,6 +238,8 @@ public sealed class RecurringWorkflows(ITemporalClient client, WorkerSettings se
             new WorkflowOptions(NotificationSweepWorkflow.Id, TaskQueues.Backup) { CronSchedule = NotificationSweepWorkflow.Cron })).ConfigureAwait(false);
         await StartAsync("host disk watch", () => client.StartWorkflowAsync((HostDiskWatchWorkflow w) => w.RunAsync(),
             new WorkflowOptions(HostDiskWatchWorkflow.Id, TaskQueues.Backup) { CronSchedule = HostDiskWatchWorkflow.Cron })).ConfigureAwait(false);
+        await StartAsync("vault watch", () => client.StartWorkflowAsync((VaultWatchWorkflow w) => w.RunAsync(),
+            new WorkflowOptions(VaultWatchWorkflow.Id, TaskQueues.Backup) { CronSchedule = VaultWatchWorkflow.Cron })).ConfigureAwait(false);
     }
 
     private async Task StartAsync(string name, Func<Task> start)

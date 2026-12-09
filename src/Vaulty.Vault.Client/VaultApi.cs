@@ -79,6 +79,36 @@ public sealed class VaultApi(HttpClient http)
         return null;
     }
 
+    /// <summary>The tenants the vault holds or held (reader, worker, gc and recovery roles).</summary>
+    public async Task<IReadOnlyList<VaultTenantDto>> TenantsAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await http.GetAsync("v1/tenants", cancellationToken).ConfigureAwait(false);
+        Ensure(response, "tenants");
+        return await response.Content.ReadFromJsonAsync<List<VaultTenantDto>>(cancellationToken).ConfigureAwait(false) ?? [];
+    }
+
+    /// <summary>One tenant as the vault knows it; null when the vault never held it.</summary>
+    public async Task<VaultTenantDto?> TenantAsync(Guid tenantId, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.GetAsync($"v1/tenants/{tenantId:D}", cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        Ensure(response, "tenant");
+        return await response.Content.ReadFromJsonAsync<VaultTenantDto>(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Has the vault take on a tenant (admin role); admitting twice is harmless. Throws <see cref="VaultTenantLeftException"/>
+    /// for a tenant that left the vault: it never comes back.
+    /// </summary>
+    public async Task<VaultTenantDto> AdmitTenantAsync(Guid tenantId, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.PostAsync($"v1/tenants/{tenantId:D}", null, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Conflict) throw new VaultTenantLeftException($"Tenant {tenantId} left this vault and cannot be admitted again.");
+        Ensure(response, "admit tenant");
+        return await response.Content.ReadFromJsonAsync<VaultTenantDto>(cancellationToken).ConfigureAwait(false)
+               ?? throw new ObjectStoreException("The vault sent an empty answer.");
+    }
+
     /// <summary>
     /// What one role can do, without leaving anything behind on the vault: each probe either succeeds or is refused for a
     /// reason other than permission (a missing object, a missing release). Returns (check, passed, detail).
@@ -156,9 +186,13 @@ public sealed class VaultApi(HttpClient http)
     internal static void Ensure(HttpResponseMessage response, string operation)
     {
         if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized) throw new ObjectStoreAccessDeniedException("", operation);
+        if (response.StatusCode == HttpStatusCode.MisdirectedRequest) throw VaultTenantUnknownException.For(response.RequestMessage?.RequestUri?.AbsolutePath ?? "", operation);
         if (!response.IsSuccessStatusCode) throw new ObjectStoreException($"The vault answered {(int)response.StatusCode} to {operation}.");
     }
 }
+
+/// <summary>The tenant left the vault (released and shredded there); the vault does not take it on again.</summary>
+public sealed class VaultTenantLeftException(string message) : ObjectStoreException(message);
 
 /// <summary>A legal hold on the vault covers the release that was asked for.</summary>
 public sealed class VaultLegalHoldException(string message) : ObjectStoreException(message);

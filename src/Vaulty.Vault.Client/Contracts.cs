@@ -13,7 +13,7 @@ public sealed record PoolInfo(string Name, string Health, long SizeBytes, long A
 
 public sealed record StatusDto(string Version, long Objects, long Bytes, long Unsealed, bool Sealing, long FreeBytes, long TotalBytes,
     DateTimeOffset TrustedTime, DateTimeOffset SystemTime, string? ClockSuspicion, int PendingReleases, int LegalHolds, bool AlarmChannel,
-    PoolInfo? Pool = null, int ReleaseWaitDays = 30, bool KeyVolumes = false);
+    PoolInfo? Pool = null, int ReleaseWaitDays = 30, bool KeyVolumes = false, int Tenants = 0);
 
 public sealed record EventDto(long Id, DateTimeOffset At, string Severity, string Kind, string Message, bool Alarm, DateTimeOffset? SentAt);
 
@@ -51,3 +51,10 @@ public sealed record PairRequest(string Nonce, IReadOnlyList<PairCertificate> Ce
 
 /// <param name="Mac">Proof that the vault knows the pairing code (base64).</param>
 public sealed record PairResponse(string Mac, string ServerName, string Version);
+
+/// <summary>The answer of a vault to a request for a tenant it does not hold (status 421).</summary>
+public sealed record UnknownTenantDto(string Error, Guid Tenant);
+
+/// <summary>A tenant a vault holds, with what it stores of it.</summary>
+/// <param name="State">admitted or left.</param>
+public sealed record VaultTenantDto(Guid Tenant, string State, DateTimeOffset AdmittedAt, DateTimeOffset? ClosedAt, long Objects, long Bytes);

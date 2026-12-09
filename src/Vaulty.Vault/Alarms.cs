@@ -114,12 +114,12 @@ public sealed class AlarmService(MetadataStore metadata, TimeProvider clock, IEn
         logger.Log(level, "Vault event {Kind}: {Message}", kind, message);
     }
 
-    /// <summary>Like <see cref="Raise"/>, but at most one alarm per kind per hour.</summary>
-    public void RaiseThrottled(string severity, string kind, string message)
+    /// <summary>Like <see cref="Raise"/>, but at most one alarm per kind (or per <paramref name="throttleKey"/>) per hour.</summary>
+    public void RaiseThrottled(string severity, string kind, string message, string? throttleKey = null)
     {
         var now = clock.GetUtcNow();
         var alarm = true;
-        _lastByKind.AddOrUpdate(kind, now, (_, last) =>
+        _lastByKind.AddOrUpdate(throttleKey ?? kind, now, (_, last) =>
         {
             if (now - last < ThrottleWindow)
             {

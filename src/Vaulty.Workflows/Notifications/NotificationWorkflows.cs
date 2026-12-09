@@ -97,3 +97,38 @@ public sealed class HostDiskActivities(HostDiskMonitor monitor)
         return assessments.Count(a => a.Level != DiskLevel.Ok || a.FillsSoon);
     }
 }
+
+/// <summary>
+/// Every five minutes: reads the capacity of every paired vault and raises or closes its alerts (no new tenants from 80 %,
+/// move from 85 %, add a vault from 90 %, unreachable). Does nothing when the storage is not vaults.
+/// </summary>
+[Workflow]
+public sealed class VaultWatchWorkflow
+{
+    public const string Id = "vault-watch";
+    public const string Cron = "*/5 * * * *";
+
+    [WorkflowRun]
+    public async Task<int> RunAsync()
+    {
+        try
+        {
+            return await Workflow.ExecuteActivityAsync((VaultWatchActivities a) => a.CheckAsync(), ActivityPolicies.Database());
+        }
+        catch (Temporalio.Exceptions.ActivityFailureException)
+        {
+            return -1; // the next run tries again
+        }
+    }
+}
+
+public sealed class VaultWatchActivities(Vaulty.Infrastructure.Storage.VaultPlacement placement)
+{
+    /// <summary>Returns the number of vaults that take no new tenants or cannot be reached.</summary>
+    [Activity("VaultCapacityCheck")]
+    public async Task<int> CheckAsync()
+    {
+        var capacities = await placement.CheckCapacityAsync(ActivityExecutionContext.Current.CancellationToken).ConfigureAwait(false);
+        return capacities.Count(c => !c.Reachable || c.Level != Vaulty.Infrastructure.Storage.VaultFillLevel.Accepting);
+    }
+}

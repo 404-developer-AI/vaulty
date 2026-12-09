@@ -40,7 +40,7 @@ internal sealed class LocalVault : IAsyncDisposable
     public string Thumbprint => CertificateThumbprint.Of(Certificate);
 
     /// <param name="clock">The vault's clock (default the system clock); its monotonic count follows it, so moving it never looks suspicious.</param>
-    public static async Task<LocalVault> StartAsync(TimeProvider? clock = null, IKeyVolumes? keyVolumes = null)
+    public static async Task<LocalVault> StartAsync(TimeProvider? clock = null, IKeyVolumes? keyVolumes = null, IDiskSpace? disk = null)
     {
         var root = Path.Combine(Path.GetTempPath(), "vaulty-vault-it-" + Guid.NewGuid().ToString("N"));
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -64,6 +64,7 @@ internal sealed class LocalVault : IAsyncDisposable
         {
             b.Logging.ClearProviders();
             if (keyVolumes is not null) b.Services.AddSingleton(keyVolumes);
+            if (disk is not null) b.Services.AddSingleton(disk);
         }, new FollowingMonotonicClock(wall), alarmChannels: []);
         await app.StartAsync();
         return new LocalVault(root, options, certificate, app);
@@ -144,29 +145,38 @@ public sealed class VaultPairingSetupTests(PostgresDatabase db) : IClassFixture<
         var paired = await setup.PairAsync(vault.Address, code, "user:test");
         Assert.True(paired.IsVault);
         Assert.True(paired.Ready, string.Join("; ", paired.LastTest!.Checks.Where(c => !c.Passed).Select(c => $"{c.Name}: {c.Detail}")));
-        Assert.Equal(vault.Thumbprint, paired.Vault!.ServerThumbprint);
+        var pairedVault = Assert.Single(paired.AllVaults);
+        Assert.Equal(vault.Thumbprint, pairedVault.ServerThumbprint);
+        Assert.NotEqual(Guid.Empty, pairedVault.Id);
         Assert.Equal(5, (await StoredAsync()).Secrets);
         var reloaded = await settings.GetAsync<StorageSettings>(StorageSettings.SettingKey);
-        Assert.Equal(paired.Vault.Certificates.OrderBy(c => c.Key), reloaded!.Vault!.Certificates.OrderBy(c => c.Key));
+        Assert.Equal(pairedVault.Certificates.OrderBy(c => c.Key), Assert.Single(reloaded!.AllVaults).Certificates.OrderBy(c => c.Key));
         Assert.Equal(5, vault.Metadata.ListClients().Count);
 
-        // The portal's view of the vault, and the store each service gets from the factory.
-        var overview = await setup.OverviewAsync(reloaded);
+        // The same vault cannot be paired twice.
+        var (again, _) = PairingService.Open(vault.Metadata, DateTimeOffset.UtcNow);
+        await Assert.ThrowsAsync<StorageSetupException>(() => setup.PairAsync(vault.Address, again, "user:test"));
+
+        // The portal's view of the vault; with vaults, a service asks for the store of a tenant, never for one store.
+        var overview = await setup.OverviewAsync(pairedVault);
         Assert.Contains(overview.Events, e => e.Kind == "paired");
         var factory = new StorageClientFactory(settings, secrets, TimeProvider.System);
-        Assert.IsType<VaultObjectStore>(await factory.CreateAsync(StorageRole.Worker));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => factory.CreateAsync(StorageRole.Worker));
         var exports = await new ExportStorage(factory, StorageRole.Worker, Path.Combine(vault.Options.StateDirectory, "exports")).StoreAsync();
         await exports.PutAsync("exports/one.zip", new MemoryStream([1, 2, 3]), new ObjectPutOptions(null, FailIfExists: false));
         Assert.NotNull(await exports.HeadAsync("exports/one.zip"));
         await exports.DeleteAsync("exports/one.zip");
         Assert.Null(await exports.HeadAsync("exports/one.zip"));
 
-        // The recovery certificate leaves only with a password, and opens only with it.
-        await Assert.ThrowsAsync<StorageSetupException>(() => setup.RecoveryCertificateAsync("short"));
-        var pfx = await setup.RecoveryCertificateAsync("a long enough password");
+        // The recovery file leaves only with a password, and its certificate opens only with it.
+        await Assert.ThrowsAsync<StorageSetupException>(() => setup.RecoveryBundleAsync("short"));
+        var bundle = VaultRecoveryBundle.Parse(await setup.RecoveryBundleAsync("a long enough password"))!;
+        var entry = Assert.Single(bundle.Vaults);
+        Assert.Equal((vault.Thumbprint, pairedVault.Address), (entry.Thumbprint, entry.Address));
+        var pfx = Convert.FromBase64String(entry.Certificate);
         Assert.ThrowsAny<CryptographicException>(() => X509CertificateLoader.LoadPkcs12(pfx, "wrong password"));
         using var recovery = X509CertificateLoader.LoadPkcs12(pfx, "a long enough password");
-        Assert.Equal(paired.Vault.Certificates[VaultRoleNames.Recover], CertificateThumbprint.Of(recovery));
+        Assert.Equal(pairedVault.Certificates[VaultRoleNames.Recover], CertificateThumbprint.Of(recovery));
     }
 }
 
@@ -185,6 +195,7 @@ public sealed class VaultBackupRecoverTests(TemporalFixture fixture, ITestOutput
         using var mail = new MailboxSimulator(items: 60, seed: 73);
         await using var harness = new BackupHarness(fixture, mail, new VaultBackupStorage(workerStore));
         await harness.SeedTenantAsync();
+        vault.Metadata.AdmitTenant(harness.Tenant, DateTimeOffset.UtcNow, "test");
         var mailbox = await harness.SeedMailboxAsync();
         harness.StartWorker();
         var (first, firstSnapshot) = await harness.BackupAsync(mailbox);
@@ -218,14 +229,42 @@ public sealed class VaultBackupRecoverTests(TemporalFixture fixture, ITestOutput
             var certificateFile = Path.Combine(work, "recovery.p12");
             await File.WriteAllBytesAsync(certificateFile, certificates[VaultRoleNames.Recover].Export(X509ContentType.Pkcs12, "recovery password"));
             var outDir = Path.Combine(work, "out");
+
+            // The recovery file names two vaults; the other one, asked first, does not hold the tenant.
+            await using var other = await LocalVault.StartAsync();
+            var otherCertificates = await other.PairAsync();
+            VaultRecoveryEntry Entry(string name, LocalVault v, X509Certificate2 c) =>
+                new(name, v.Address, v.Thumbprint, Convert.ToBase64String(c.Export(X509ContentType.Pkcs12, "recovery password")));
+            var bundleFile = Path.Combine(work, "vaults.json");
+            await File.WriteAllBytesAsync(bundleFile, VaultRecoveryBundle.Serialize(new VaultRecoveryBundle(VaultRecoveryBundle.FormatName, DateTimeOffset.UtcNow,
+                [Entry("other", other, otherCertificates[VaultRoleNames.Recover]), Entry("holder", vault, certificates[VaultRoleNames.Recover])])));
             using var log = new StringWriter();
             using var errors = new StringWriter();
             var exit = await RecoverCommand.RunAsync(
-                ["--tenant", harness.Tenant.ToString(), "--out", outDir, "--master-key-file", keyFile,
-                 "--vault", vault.Address, "--vault-thumbprint", vault.Thumbprint, "--vault-certificate", certificateFile],
+                ["--tenant", harness.Tenant.ToString(), "--out", outDir, "--master-key-file", keyFile, "--vaults", bundleFile],
                 log, errors, name => name == RecoverCommand.CertificatePasswordVariable ? "recovery password" : null);
             output.WriteLine(log.ToString());
             Assert.True(exit == 0, errors.ToString());
+            Assert.Contains("Vault other: does not hold the tenant", log.ToString(), StringComparison.Ordinal);
+            Assert.Contains("Reading tenant", log.ToString(), StringComparison.Ordinal);
+            Assert.Contains("from vault holder", log.ToString(), StringComparison.Ordinal);
+
+            // Only vaults that do not hold the tenant: refused, nothing written.
+            using var noneLog = new StringWriter();
+            using var none = new StringWriter();
+            Assert.Equal(1, await RecoverCommand.RunAsync(
+                ["--tenant", harness.Tenant.ToString(), "--out", Path.Combine(work, "none"), "--master-key-file", keyFile,
+                 "--vault", other.Address, "--vault-thumbprint", other.Thumbprint, "--vault-certificate", WriteCertificate("other.p12", otherCertificates)],
+                noneLog, none, name => name == RecoverCommand.CertificatePasswordVariable ? "recovery password" : null));
+            Assert.Contains("holds tenant", none.ToString(), StringComparison.Ordinal);
+            Assert.False(Directory.Exists(Path.Combine(work, "none", mailbox.ToString("D"))));
+
+            string WriteCertificate(string name, Dictionary<string, X509Certificate2> set)
+            {
+                var file = Path.Combine(work, name);
+                File.WriteAllBytes(file, set[VaultRoleNames.Recover].Export(X509ContentType.Pkcs12, "recovery password"));
+                return file;
+            }
 
             var recovered = RecoverTests.Files(Path.Combine(outDir, mailbox.ToString("D"), newest.ToString("D")));
             Assert.Equal(platform.Keys.Order(StringComparer.Ordinal), recovered.Keys.Order(StringComparer.Ordinal));

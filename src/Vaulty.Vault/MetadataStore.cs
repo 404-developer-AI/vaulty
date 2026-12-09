@@ -113,10 +113,30 @@ public sealed partial class MetadataStore
                 PRAGMA user_version = 2;
                 COMMIT;
                 """);
+            version = 2;
+        }
+        if (version == 2)
+        {
+            // Version 3: the tenants this vault holds. Every tenant that already has objects here is one of them.
+            Execute(connection, """
+                BEGIN;
+                CREATE TABLE tenants (
+                    tenant      TEXT PRIMARY KEY NOT NULL,
+                    state       TEXT NOT NULL,
+                    admitted_ms INTEGER NOT NULL,
+                    admitted_by TEXT NOT NULL,
+                    closed_ms   INTEGER NULL
+                ) WITHOUT ROWID;
+                INSERT INTO tenants (tenant, state, admitted_ms, admitted_by)
+                SELECT DISTINCT substr(key, 9, 36), 'admitted', CAST(strftime('%s', 'now') AS INTEGER) * 1000, 'existing data'
+                  FROM objects WHERE key LIKE 'tenants/%' AND length(key) > 45 AND substr(key, 45, 1) = '/';
+                PRAGMA user_version = 3;
+                COMMIT;
+                """);
         }
     }
 
-    public const int SchemaVersion = 2;
+    public const int SchemaVersion = 3;
 
     private static long Scalar(SqliteConnection connection, string sql)
     {

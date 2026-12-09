@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -120,7 +121,7 @@ public sealed class RunningVault : IAsyncDisposable
 
     public static async Task<RunningVault> StartAsync(IObjectSealer? sealer = null, TimeProvider? clock = null,
         IMonotonicClock? monotonic = null, IEnumerable<IAlarmChannel>? alarmChannels = null, IPoolInspector? pool = null,
-        Action<Microsoft.AspNetCore.Builder.WebApplicationBuilder>? configure = null)
+        Action<Microsoft.AspNetCore.Builder.WebApplicationBuilder>? configure = null, bool admitTenants = true)
     {
         var dirs = new TempVaultDirs();
         var options = dirs.Options(TestCertificates.FreePort(), TestCertificates.FreePort());
@@ -133,6 +134,9 @@ public sealed class RunningVault : IAsyncDisposable
             {
                 builder.Logging.AddProvider(logs);
                 if (pool is not null) builder.Services.AddSingleton(pool);
+                // Most tests are about other things than placement: there, every tenant a request names is admitted first,
+                // as Vaulty does when it places a tenant. The placement tests turn this off.
+                if (admitTenants) builder.Services.AddSingleton<Microsoft.AspNetCore.Hosting.IStartupFilter, AdmitEveryTenant>();
                 configure?.Invoke(builder);
             }, monotonic, new FakeTimeServers(), alarmChannels ?? []);
         await app.StartAsync();
@@ -212,4 +216,47 @@ public sealed class FakePool : IPoolInspector
     public PoolInfo? Pool { get; set; }
 
     public Task<PoolInfo?> InspectAsync(CancellationToken cancellationToken) => Task.FromResult(Pool);
+}
+
+/// <summary>Test middleware: admits the tenant a request names (path, prefix or body) before the vault's gate sees it.</summary>
+internal sealed class AdmitEveryTenant : Microsoft.AspNetCore.Hosting.IStartupFilter
+{
+    public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+    {
+        app.Use(async (context, call) =>
+        {
+            var metadata = context.RequestServices.GetRequiredService<MetadataStore>();
+            var path = context.Request.Path.Value ?? "";
+            var tenants = new List<Guid>();
+            foreach (var text in new[] { path, context.Request.Query["prefix"].ToString() })
+            {
+                foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, "tenants/([0-9a-fA-F-]{36})"))
+                {
+                    if (Guid.TryParse(m.Groups[1].Value, out var g)) tenants.Add(g);
+                }
+            }
+            if (HttpMethods.IsPost(context.Request.Method) && (path.EndsWith("/releases", StringComparison.Ordinal) || path.Contains("/legal-holds", StringComparison.Ordinal)))
+            {
+                context.Request.EnableBuffering();
+                try
+                {
+                    using var doc = await System.Text.Json.JsonDocument.ParseAsync(context.Request.Body);
+                    foreach (var p in doc.RootElement.EnumerateObject())
+                    {
+                        if (p.Name.Equals("tenantId", StringComparison.OrdinalIgnoreCase) && p.Value.TryGetGuid(out var g)) tenants.Add(g);
+                    }
+                }
+                catch (System.Text.Json.JsonException)
+                {
+                }
+                context.Request.Body.Position = 0;
+            }
+            foreach (var tenant in tenants.Where(t => metadata.FindTenant(t) is null && t != MetadataStore.ProbeTenant))
+            {
+                metadata.AdmitTenant(tenant, DateTimeOffset.UtcNow, "test");
+            }
+            await call(context);
+        });
+        next(app);
+    };
 }

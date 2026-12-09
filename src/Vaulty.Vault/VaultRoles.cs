@@ -39,6 +39,12 @@ public enum VaultOperation
 
     /// <summary>Destroy the key files and key volume of a tenant whose release has taken effect (crypto-shredding).</summary>
     Shred,
+
+    /// <summary>
+    /// Take on a new tenant. Until then the vault refuses every request for it. Admitting never moves or removes anything,
+    /// and a tenant that left the vault is never admitted again.
+    /// </summary>
+    AdmitTenant,
 }
 
 /// <summary>The fixed permission table of a vault. It is code, not configuration: nobody can widen it at run time.</summary>
@@ -53,7 +59,7 @@ public static class VaultPermissions
         ],
         [VaultRole.Reader] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List, VaultOperation.Status],
         [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete, VaultOperation.Shred],
-        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold],
+        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold, VaultOperation.AdmitTenant],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
     };
 

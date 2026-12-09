@@ -266,3 +266,10 @@ public sealed class HostDisksMigration : SqlMigration
 {
     protected override string ScriptName => "0024_host_disks";
 }
+
+[DbContext(typeof(VaultyDbContext))]
+[Migration("20261111000025_VaultPlacement")]
+public sealed class VaultPlacementMigration : SqlMigration
+{
+    protected override string ScriptName => "0025_vault_placement";
+}

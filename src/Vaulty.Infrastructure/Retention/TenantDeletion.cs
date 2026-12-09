@@ -122,8 +122,8 @@ public sealed class TenantDeletion(NpgsqlDataSource dataSource, TimeProvider clo
         {
             // The vault's release first: once the vault has released the tenant, the deletion can no longer be withdrawn.
             if (vault is null) throw new InvalidOperationException("The vault of this deletion cannot be reached from here.");
-            if (await vault.CancelReleaseAsync(releaseId, cancellationToken).ConfigureAwait(false) is null
-                && (await vault.ReleasesAsync(cancellationToken).ConfigureAwait(false)).Any(r => r.Id == releaseId && r.Status == "applied"))
+            if (await vault.CancelReleaseAsync(tenantId, releaseId, cancellationToken).ConfigureAwait(false) is null
+                && (await vault.ReleasesAsync(tenantId, cancellationToken).ConfigureAwait(false)).Any(r => r.Id == releaseId && r.Status == "applied"))
             {
                 throw new InvalidOperationException("The vault has already released this tenant; its deletion can no longer be withdrawn.");
             }
@@ -191,7 +191,7 @@ public sealed class TenantDeletion(NpgsqlDataSource dataSource, TimeProvider clo
             cancellationToken: cancellationToken)).ConfigureAwait(false);
         if (changed == 0)
         {
-            await vault.CancelReleaseAsync(release.Id, cancellationToken).ConfigureAwait(false);
+            await vault.CancelReleaseAsync(tenantId, release.Id, cancellationToken).ConfigureAwait(false);
             throw new InvalidOperationException("The tenant changed meanwhile. Load the page again and retry.");
         }
         await session.Connection.ExecuteAsync(new CommandDefinition(

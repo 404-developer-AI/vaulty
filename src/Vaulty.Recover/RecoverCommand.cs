@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Vaulty.Core.Abstractions;
 using Vaulty.Infrastructure.Storage;
 
@@ -25,10 +26,12 @@ public static class RecoverCommand
           --bucket <name>            the backup bucket
           --access-key-id <id>       access key id; the secret key is read from VAULTY_RECOVER_SECRET_ACCESS_KEY
 
-        Vaulty Vault (the recovery certificate from Settings > Storage; it can only read):
-          --vault <address>          the vault, for example vault.example.com:8475
-          --vault-thumbprint <hex>   the vault's certificate (SHA-256) as shown in Settings > Storage and on the vault console
-          --vault-certificate <file> the recovery certificate (.p12); its password is read from VAULTY_RECOVER_CERTIFICATE_PASSWORD
+        Vaulty Vaults (read only; every vault given is asked whether it holds the tenant, and the one that does is read):
+          --vaults <file>            the recovery file from Settings > Storage (every paired vault); the password of its
+                                     certificates is read from VAULTY_RECOVER_CERTIFICATE_PASSWORD
+          --vault <address>          or one vault, for example vault.example.com:8475 (repeatable, with the two options below
+          --vault-thumbprint <hex>   in the same order): the vault's certificate (SHA-256) as shown in Settings > Storage and on
+          --vault-certificate <file> the vault console, and its recovery certificate (.p12, password as above)
 
         Keys:
           --master-key-file <file>   the recovery copy of the host master key (base64), or set VAULTY_RECOVER_MASTER_KEY
@@ -72,7 +75,7 @@ public static class RecoverCommand
         try
         {
             masterKey = ReadMasterKey(options, environment);
-            var store = storeFactory?.Invoke(options) ?? CreateStore(options, environment);
+            var store = storeFactory?.Invoke(options) ?? await CreateStoreAsync(options, environment, output, cancellationToken).ConfigureAwait(false);
             try
             {
                 var report = await TenantRecovery.RunAsync(store, masterKey, new RecoveryRequest(options.TenantId!.Value, options.OutputDirectory!)
@@ -129,33 +132,123 @@ public static class RecoverCommand
         return key;
     }
 
-    private static IObjectStore CreateStore(RecoverOptions options, Func<string, string?> environment)
+    private static async Task<IObjectStore> CreateStoreAsync(RecoverOptions options, Func<string, string?> environment, TextWriter output,
+        CancellationToken cancellationToken)
     {
         if (options.StoreDirectory is { } directory) return new DirectoryObjectStore(directory);
-        if (options.Vault is { } vault)
+        if (options.UsesVaults)
         {
-            Uri address;
+            var connections = VaultConnections(options, environment);
             try
             {
-                address = VaultSetup.ParseAddress(vault);
+                return await FindTenantVaultAsync(connections, options.TenantId!.Value, output, cancellationToken).ConfigureAwait(false);
             }
-            catch (StorageSetupException ex)
+            finally
             {
-                throw new RecoveryException(ex.Message);
+                foreach (var (_, c) in connections) c.ClientCertificate.Dispose();
             }
-            var certificate = Vaulty.Vault.VaultClientCertificates.Import(File.ReadAllBytes(options.VaultCertificate!), environment(CertificatePasswordVariable));
-            if (!certificate.HasPrivateKey) throw new RecoveryException("The recovery certificate file has no private key.");
-            return new Vaulty.Vault.VaultObjectStore(new Vaulty.Vault.VaultConnection(address, options.VaultThumbprint!, certificate));
         }
         var secret = environment(SecretKeyVariable);
         if (string.IsNullOrEmpty(secret)) throw new RecoveryException($"Set {SecretKeyVariable} to the secret access key.");
         using var secretKey = new Secret("recover.secret-access-key", 1, System.Text.Encoding.UTF8.GetBytes(secret));
         return new S3ObjectStore(new S3StoreSettings(options.Endpoint!, options.Region!, options.Bucket!, options.AccessKeyId!), secretKey);
     }
+
+    /// <summary>The vaults to ask, as the recovery role: from the recovery file, or from the --vault options.</summary>
+    private static List<(string Name, Vaulty.Vault.VaultConnection Connection)> VaultConnections(RecoverOptions options, Func<string, string?> environment)
+    {
+        var password = environment(CertificatePasswordVariable);
+        var list = new List<(string, Vaulty.Vault.VaultConnection)>();
+        if (options.VaultBundle is { } file)
+        {
+            var bundle = VaultRecoveryBundle.Parse(File.ReadAllBytes(file))
+                         ?? throw new RecoveryException($"{file} is not a vault recovery file from Settings > Storage.");
+            foreach (var entry in bundle.Vaults)
+            {
+                X509Certificate2 certificate;
+                try
+                {
+                    certificate = Vaulty.Vault.VaultClientCertificates.Import(Convert.FromBase64String(entry.Certificate), password);
+                }
+                catch (CryptographicException)
+                {
+                    throw new RecoveryException($"The recovery certificate of {entry.Name} cannot be opened: check {CertificatePasswordVariable}.");
+                }
+                list.Add((entry.Name, new Vaulty.Vault.VaultConnection(Address(entry.Address), entry.Thumbprint, certificate)));
+            }
+            return list;
+        }
+        for (var i = 0; i < options.Vaults.Count; i++)
+        {
+            var certificate = Vaulty.Vault.VaultClientCertificates.Import(File.ReadAllBytes(options.VaultCertificates[i]), password);
+            if (!certificate.HasPrivateKey) throw new RecoveryException($"The recovery certificate file {options.VaultCertificates[i]} has no private key.");
+            list.Add((options.Vaults[i], new Vaulty.Vault.VaultConnection(Address(options.Vaults[i]), options.VaultThumbprints[i], certificate)));
+        }
+        return list;
+    }
+
+    private static Uri Address(string text)
+    {
+        try
+        {
+            return VaultSetup.ParseAddress(text);
+        }
+        catch (StorageSetupException ex)
+        {
+            throw new RecoveryException(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Asks every vault whether it holds the tenant, and returns the store of the one that does. Refuses when none does
+    /// (naming the vaults that could not be asked) or when several do.
+    /// </summary>
+    internal static async Task<IObjectStore> FindTenantVaultAsync(IReadOnlyList<(string Name, Vaulty.Vault.VaultConnection Connection)> vaults, Guid tenantId,
+        TextWriter output, CancellationToken cancellationToken)
+    {
+        var holders = new List<(string Name, Vaulty.Vault.VaultConnection Connection)>();
+        var failed = new List<string>();
+        foreach (var (name, connection) in vaults)
+        {
+            try
+            {
+                using var http = connection.CreateHttpClient(TimeSpan.FromSeconds(30));
+                var tenant = await new Vaulty.Vault.VaultApi(http).TenantAsync(tenantId, cancellationToken).ConfigureAwait(false);
+                await output.WriteLineAsync($"Vault {name}: {(tenant is null ? "does not hold the tenant" : tenant.State == "admitted"
+                    ? $"holds the tenant ({tenant.Objects} objects)" : "the tenant left this vault (shredded)")}").ConfigureAwait(false);
+                if (tenant is { State: "admitted" }) holders.Add((name, connection));
+            }
+            catch (Exception ex) when (ex is HttpRequestException or ObjectStoreException or TaskCanceledException)
+            {
+                if (cancellationToken.IsCancellationRequested) throw;
+                await output.WriteLineAsync($"Vault {name}: cannot be asked ({ex.Message})").ConfigureAwait(false);
+                failed.Add(name);
+            }
+        }
+        if (holders.Count > 1) throw new RecoveryException($"Several vaults hold tenant {tenantId} ({string.Join(", ", holders.Select(h => h.Name))}); give only one of them.");
+        if (holders.Count == 0)
+        {
+            throw new RecoveryException(failed.Count > 0
+                ? $"No vault that answered holds tenant {tenantId}; these could not be asked: {string.Join(", ", failed)}."
+                : $"None of the {vaults.Count} vault(s) holds tenant {tenantId}.");
+        }
+        var (holderName, holder) = holders[0];
+        await output.WriteLineAsync($"Reading tenant {tenantId} from vault {holderName}.").ConfigureAwait(false);
+        // The store gets its own copy of the certificate: the caller disposes the ones it read.
+        var copy = Vaulty.Vault.VaultClientCertificates.Import(Vaulty.Vault.VaultClientCertificates.Export(holder.ClientCertificate));
+        return new Vaulty.Vault.VaultObjectStore(holder with { ClientCertificate = copy });
+    }
 }
 
 public sealed class RecoverOptions
 {
+    public List<string> Vaults { get; } = [];
+    public List<string> VaultThumbprints { get; } = [];
+    public List<string> VaultCertificates { get; } = [];
+    public string? VaultBundle { get; private set; }
+
+    public bool UsesVaults => VaultBundle is not null || Vaults.Count > 0;
+
     public Guid? TenantId { get; private set; }
     public string? OutputDirectory { get; private set; }
     public string? StoreDirectory { get; private set; }
@@ -163,9 +256,6 @@ public sealed class RecoverOptions
     public string? Region { get; private set; }
     public string? Bucket { get; private set; }
     public string? AccessKeyId { get; private set; }
-    public string? Vault { get; private set; }
-    public string? VaultThumbprint { get; private set; }
-    public string? VaultCertificate { get; private set; }
     public string? MasterKeyFile { get; private set; }
     public int? MasterKeyVersion { get; private set; }
     public List<Guid> Objects { get; } = [];
@@ -191,9 +281,10 @@ public sealed class RecoverOptions
                 case "--region": o.Region = Value(); break;
                 case "--bucket": o.Bucket = Value(); break;
                 case "--access-key-id": o.AccessKeyId = Value(); break;
-                case "--vault": o.Vault = Value(); break;
-                case "--vault-thumbprint": o.VaultThumbprint = Value().Replace(":", "", StringComparison.Ordinal).ToLowerInvariant(); break;
-                case "--vault-certificate": o.VaultCertificate = Value(); break;
+                case "--vaults": o.VaultBundle = Value(); break;
+                case "--vault": o.Vaults.Add(Value()); break;
+                case "--vault-thumbprint": o.VaultThumbprints.Add(Value().Replace(":", "", StringComparison.Ordinal).ToLowerInvariant()); break;
+                case "--vault-certificate": o.VaultCertificates.Add(Value()); break;
                 case "--master-key-file": o.MasterKeyFile = Value(); break;
                 case "--master-key-version":
                     o.MasterKeyVersion = int.TryParse(Value(), out var v) && v > 0 ? v : throw new RecoveryException("--master-key-version must be a positive number.");
@@ -208,18 +299,22 @@ public sealed class RecoverOptions
         if (o.TenantId is null) throw new RecoveryException("--tenant is required.");
         if (string.IsNullOrEmpty(o.OutputDirectory)) throw new RecoveryException("--out is required.");
         var s3 = o.Endpoint is not null || o.Bucket is not null || o.AccessKeyId is not null || o.Region is not null;
-        var vault = o.Vault is not null || o.VaultThumbprint is not null || o.VaultCertificate is not null;
+        var vault = o.VaultBundle is not null || o.Vaults.Count + o.VaultThumbprints.Count + o.VaultCertificates.Count > 0;
         if ((o.StoreDirectory is not null ? 1 : 0) + (s3 ? 1 : 0) + (vault ? 1 : 0) > 1)
         {
             throw new RecoveryException("Use one source: --store-dir, the S3 options or the vault options.");
         }
         if (vault)
         {
-            if (o.Vault is null || o.VaultThumbprint is null || o.VaultCertificate is null)
+            if (o.VaultBundle is not null && o.Vaults.Count + o.VaultThumbprints.Count + o.VaultCertificates.Count > 0)
             {
-                throw new RecoveryException("A vault needs --vault, --vault-thumbprint and --vault-certificate.");
+                throw new RecoveryException("Use either --vaults or the --vault options.");
             }
-            if (o.VaultThumbprint.Length != 64 || !o.VaultThumbprint.All(Uri.IsHexDigit))
+            if (o.VaultBundle is null && (o.Vaults.Count != o.VaultThumbprints.Count || o.Vaults.Count != o.VaultCertificates.Count))
+            {
+                throw new RecoveryException("Every vault needs --vault, --vault-thumbprint and --vault-certificate, in the same order.");
+            }
+            if (o.VaultThumbprints.FirstOrDefault(t => t.Length != 64 || !t.All(Uri.IsHexDigit)) is not null)
             {
                 throw new RecoveryException("--vault-thumbprint is the 64-character SHA-256 of the vault certificate.");
             }

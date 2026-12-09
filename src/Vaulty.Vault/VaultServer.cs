@@ -69,6 +69,7 @@ public static class VaultServer
         builder.Services.AddSingleton<LockService>();
         builder.Services.AddSingleton<PairingService>();
         builder.Services.AddSingleton<IPoolInspector, ZpoolInspector>();
+        builder.Services.AddSingleton<IDiskSpace, DriveDiskSpace>();
         builder.Services.AddSingleton<IKeyVolumes>(
             !string.IsNullOrEmpty(options.KeyHelperUnit) ? new SystemdKeyVolumes(options.KeyHelperUnit, new ProcessCommandRunner())
             : !string.IsNullOrEmpty(options.KeyHelper) ? new HelperKeyVolumes(options.KeyHelper)
@@ -141,7 +142,7 @@ public static class VaultServer
                 PutRefusal.NotReplaceable => Results.BadRequest("Only a pointer file of at most 256 bytes can be replaced."),
                 _ => Results.StatusCode(StatusCodes.Status500InternalServerError),
             };
-        }).AddEndpointFilter(new RequireOperation(VaultOperation.Put));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.Put)).AddEndpointFilter(new RequireKnownTenant());
 
         v1.MapGet("/objects/{**key}", (string key, HttpResponse response, FileObjectStore store) =>
         {
@@ -150,7 +151,7 @@ public static class VaultServer
             if (info is null || stream is null) return Results.NotFound();
             response.Headers[Sha256Header] = Convert.ToHexStringLower(info.Sha256);
             return Results.File(stream, "application/octet-stream", enableRangeProcessing: true);
-        }).AddEndpointFilter(new RequireOperation(VaultOperation.Get));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.Get)).AddEndpointFilter(new RequireKnownTenant());
 
         v1.MapMethods("/objects/{**key}", ["HEAD"], (string key, HttpResponse response, FileObjectStore store) =>
         {
@@ -161,7 +162,7 @@ public static class VaultServer
             if (info.LockedUntil is { } until) response.Headers[LockedUntilHeader] = until.ToString("O", CultureInfo.InvariantCulture);
             response.ContentLength = info.Size;
             return Results.Empty;
-        }).AddEndpointFilter(new RequireOperation(VaultOperation.Head));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.Head)).AddEndpointFilter(new RequireKnownTenant());
 
         v1.MapGet("/list", (string? prefix, string? after, int? limit, FileObjectStore store) =>
         {
@@ -171,7 +172,7 @@ public static class VaultServer
             var items = store.List(prefix, after, take + 1);
             var page = items.Take(take).Select(Dto.From).ToList();
             return Results.Ok(new ListDto(page, items.Count > take ? page[^1].Key : null));
-        }).AddEndpointFilter(new RequireOperation(VaultOperation.List));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.List)).AddEndpointFilter(new RequireKnownTenant());
 
         v1.MapDelete("/objects/{**key}", async (string key, FileObjectStore store, AlarmService alarms, CancellationToken ct) =>
         {
@@ -187,7 +188,7 @@ public static class VaultServer
                 DeleteOutcome.NotFound => Results.NotFound(),
                 _ => Results.Conflict(new { lockedUntil = decision.LockedUntil }),
             };
-        }).AddEndpointFilter(new RequireOperation(VaultOperation.Delete));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.Delete)).AddEndpointFilter(new RequireKnownTenant());
 
         v1.MapGet("/deletable", (string? prefix, string? after, int? limit, MetadataStore metadata, TimeProvider clock) =>
         {
@@ -197,33 +198,34 @@ public static class VaultServer
             var keys = metadata.ListDeletable(prefix, after, take + 1, clock.GetUtcNow(), LockRules.UnclaimedGrace);
             var page = keys.Take(take).ToList();
             return Results.Ok(new DeletableDto(page, keys.Count > take ? page[^1] : null));
-        }).AddEndpointFilter(new RequireOperation(VaultOperation.List));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.List)).AddEndpointFilter(new RequireKnownTenant());
 
         var claims = v1.MapGroup("/tenants/{tenant:guid}/protected-objects/{protectedObject:guid}");
 
         claims.MapPost("/snapshots", (Guid tenant, Guid protectedObject, CommitSnapshotRequest request, LockService locks) =>
             ClaimResult(locks.Claim(tenant, protectedObject, request.SnapshotId, request.RetainUntil, request.Keys)))
-            .AddEndpointFilter(new RequireOperation(VaultOperation.CommitSnapshot));
+            .AddEndpointFilter(new RequireOperation(VaultOperation.CommitSnapshot)).AddEndpointFilter(new RequireKnownTenant());
 
         claims.MapPost("/touch", (Guid tenant, Guid protectedObject, TouchRequest request, LockService locks) =>
             ClaimResult(locks.Claim(tenant, protectedObject, null, request.RetainUntil, request.Keys)))
-            .AddEndpointFilter(new RequireOperation(VaultOperation.Touch));
+            .AddEndpointFilter(new RequireOperation(VaultOperation.Touch)).AddEndpointFilter(new RequireKnownTenant());
 
         claims.MapPost("/extend", (Guid tenant, Guid protectedObject, ExtendRequest request, LockService locks) =>
             locks.Extend(tenant, protectedObject, request.BySeconds) is { } moved
                 ? Results.Ok(new ExtendResponse(moved))
                 : Results.BadRequest("An end date can only move later."))
-            .AddEndpointFilter(new RequireOperation(VaultOperation.Extend));
+            .AddEndpointFilter(new RequireOperation(VaultOperation.Extend)).AddEndpointFilter(new RequireKnownTenant());
 
         v1.MapGet("/status", async (MetadataStore metadata, IObjectSealer sealer, TrustedClock clock, AlarmService alarms, IPoolInspector pools,
-            IKeyVolumes keyVolumes, CancellationToken ct) =>
+            IKeyVolumes keyVolumes, IDiskSpace disk, CancellationToken ct) =>
         {
             var (objects, bytes, unsealed) = metadata.Totals();
-            var drive = new DriveInfo(Path.GetFullPath(options.DataRoot));
+            var (free, total) = disk.Measure();
             var pool = await pools.InspectAsync(ct).ConfigureAwait(false);
-            return Results.Ok(new StatusDto(ProductInfo.Version, objects, bytes, unsealed, sealer.Enabled, drive.AvailableFreeSpace, drive.TotalSize,
+            return Results.Ok(new StatusDto(ProductInfo.Version, objects, bytes, unsealed, sealer.Enabled, free, total,
                 clock.GetUtcNow(), clock.SystemNow, clock.Suspicion, metadata.ListReleases(pendingOnly: true).Count,
-                metadata.ListLegalHolds().Count, alarms.HasChannel, pool, (int)ReleaseService.Wait(metadata).TotalDays, keyVolumes.Enabled));
+                metadata.ListLegalHolds().Count, alarms.HasChannel, pool, (int)ReleaseService.Wait(metadata).TotalDays, keyVolumes.Enabled,
+                metadata.ListTenants().Count(t => t.State == VaultTenantState.Admitted)));
         }).AddEndpointFilter(new RequireOperation(VaultOperation.Status));
 
         v1.MapGet("/events", (int? limit, MetadataStore metadata) =>
@@ -234,8 +236,9 @@ public static class VaultServer
             Results.Ok(metadata.ListReleases(pendingOnly: false).Select(Dto.From)))
             .AddEndpointFilter(new RequireOperation(VaultOperation.Status));
 
-        v1.MapPost("/releases", async (ReleaseRequest request, HttpContext http, ReleaseService releases, CancellationToken ct) =>
+        v1.MapPost("/releases", async (ReleaseRequest request, HttpContext http, ReleaseService releases, MetadataStore metadata, CancellationToken ct) =>
         {
+            if (request.TenantId != Guid.Empty && !metadata.KnowsTenant(request.TenantId)) return TenantGate.Refuse(http, request.TenantId);
             var (refusal, release, created) = await releases.RequestAsync(request, ClientName(http), ct).ConfigureAwait(false);
             return refusal switch
             {
@@ -250,20 +253,55 @@ public static class VaultServer
             await releases.CancelAsync(id, ClientName(http), ct).ConfigureAwait(false) is { } cancelled ? Results.Ok(Dto.From(cancelled)) : Results.NotFound())
             .AddEndpointFilter(new RequireOperation(VaultOperation.CancelRelease));
 
-        v1.MapPost("/legal-holds", async (LegalHoldRequest request, HttpContext http, ReleaseService releases, CancellationToken ct) =>
-            request.TenantId == Guid.Empty
-                ? Results.BadRequest("A tenant is required.")
-                : Results.Ok((await releases.PlaceHoldAsync(request, ClientName(http), ct).ConfigureAwait(false)).Select(Dto.From)))
+        v1.MapPost("/legal-holds", async (LegalHoldRequest request, HttpContext http, ReleaseService releases, MetadataStore metadata, CancellationToken ct) =>
+            request.TenantId == Guid.Empty ? Results.BadRequest("A tenant is required.")
+            : !metadata.KnowsTenant(request.TenantId) ? TenantGate.Refuse(http, request.TenantId)
+            : Results.Ok((await releases.PlaceHoldAsync(request, ClientName(http), ct).ConfigureAwait(false)).Select(Dto.From)))
             .AddEndpointFilter(new RequireOperation(VaultOperation.LegalHold));
 
-        v1.MapPost("/legal-holds/lift", (LegalHoldRequest request, HttpContext http, ReleaseService releases) =>
-            releases.LiftHold(request, ClientName(http)) ? Results.NoContent() : Results.NotFound())
+        v1.MapPost("/legal-holds/lift", (LegalHoldRequest request, HttpContext http, ReleaseService releases, MetadataStore metadata) =>
+            !metadata.KnowsTenant(request.TenantId) ? TenantGate.Refuse(http, request.TenantId)
+            : releases.LiftHold(request, ClientName(http)) ? Results.NoContent() : Results.NotFound())
             .AddEndpointFilter(new RequireOperation(VaultOperation.LegalHold));
+
+        // The tenants this vault holds. Asking whether it holds one is not a request for its data: no refusal, no alarm.
+        v1.MapGet("/tenants", (MetadataStore metadata) =>
+            Results.Ok(metadata.ListTenants().Select(t => TenantDto(t, metadata))))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.List));
+
+        v1.MapGet("/tenants/{tenant:guid}", (Guid tenant, MetadataStore metadata) =>
+            metadata.FindTenant(tenant) is { } known ? Results.Ok(TenantDto(known, metadata)) : Results.NotFound())
+            .AddEndpointFilter(new RequireOperation(VaultOperation.List));
+
+        // Taking on a new tenant. A tenant that left this vault stays out.
+        v1.MapPost("/tenants/{tenant:guid}", (Guid tenant, HttpContext http, MetadataStore metadata, AlarmService alarms, TimeProvider clock) =>
+        {
+            if (tenant == MetadataStore.ProbeTenant) return Results.BadRequest("The probe tenant cannot be admitted.");
+            var before = metadata.FindTenant(tenant);
+            var now = metadata.AdmitTenant(tenant, clock.GetUtcNow(), ClientName(http));
+            if (now.State == VaultTenantState.Left)
+            {
+                alarms.Raise(AlarmService.Warning, "admit-refused", $"Admitting tenant {tenant}, asked by {ClientName(http)}, was refused: it left this vault.");
+                return Results.Conflict(new UnknownTenantDto("tenant-left", tenant));
+            }
+            if (before is null) alarms.Raise(AlarmService.Info, "tenant-admitted", $"Tenant {tenant} was admitted, asked by {ClientName(http)}.", alarm: false);
+            return before is null ? Results.Created((string?)null, TenantDto(now, metadata)) : Results.Ok(TenantDto(now, metadata));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.AdmitTenant));
 
         // Crypto-shredding of a released tenant: its key files and key volume, with the volume's snapshots.
-        v1.MapPost("/tenants/{tenant:guid}/shred", async (Guid tenant, HttpContext http, ShredService shredding, CancellationToken ct) =>
+        v1.MapPost("/tenants/{tenant:guid}/shred", async (Guid tenant, HttpContext http, ShredService shredding, MetadataStore metadata, TimeProvider clock,
+            CancellationToken ct) =>
         {
+            switch (metadata.FindTenant(tenant)?.State)
+            {
+                case VaultTenantState.Left:
+                    // Shredded before: asking again changes nothing.
+                    return Results.NoContent();
+                case null:
+                    return TenantGate.Refuse(http, tenant);
+            }
             var (outcome, message) = await shredding.ShredAsync(tenant, ClientName(http), ct).ConfigureAwait(false);
+            if (outcome == ShredOutcome.Shredded) metadata.CloseTenant(tenant, clock.GetUtcNow());
             return outcome switch
             {
                 ShredOutcome.Shredded => Results.NoContent(),
@@ -272,6 +310,12 @@ public static class VaultServer
                 _ => Results.Conflict(new ShredRefusalDto("waiting", message)),
             };
         }).AddEndpointFilter(new RequireOperation(VaultOperation.Shred));
+    }
+
+    private static VaultTenantDto TenantDto(VaultTenant tenant, MetadataStore metadata)
+    {
+        var (objects, bytes) = metadata.TenantTotals(tenant.Tenant);
+        return new VaultTenantDto(tenant.Tenant, tenant.State == VaultTenantState.Left ? "left" : "admitted", tenant.AdmittedAt, tenant.ClosedAt, objects, bytes);
     }
 
     private static string ClientName(HttpContext http) =>

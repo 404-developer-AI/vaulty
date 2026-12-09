@@ -144,6 +144,24 @@ All notable changes to this project are documented in this file. The format foll
   `clients`, `snapshot`).
 - CI: installer test of the profile `vault` on Ubuntu 24.04 with twelve files as disks: install, checks, alarms for a
   deleted snapshot and a damaging scrub, update, rollback and uninstall.
+- Several vaults behind one Vaulty. Settings > Storage pairs another vault next to the ones already paired (the same
+  vault cannot be paired twice) and shows every vault with its capacity, fill level and number of tenants. Each tenant
+  lives entirely on one vault: a new tenant goes, at its first backup, to the reachable vault with the most free space
+  that is less than 80 % full. From 80 % a vault takes no new tenants, from 85 % Vaulty raises a warning that tenants
+  should move and from 90 % a critical alert to add a vault; when no vault has room, placing a new tenant is refused
+  with an alert. The capacity is checked every five minutes.
+- Each vault keeps its own list of the tenants it holds and refuses every request for another tenant (in an object
+  key, a list prefix, a claim, a release, a legal hold or a shred) with status 421, changing nothing and raising an
+  alarm on its own channel. A vault that is upgraded admits the tenants it already has objects of; a tenant that left
+  (shredded) is never admitted again. New vault endpoints list the tenants a vault holds and admit one (admin role).
+- Vaulty's placement list in PostgreSQL is only a cache of the vaults. A missing entry is taken from the vault that
+  holds the tenant; an entry that names the wrong vault leads to a refusal and a critical alert, never to a write on
+  another vault; a tenant with backups that no vault holds is refused instead of being placed anew; nothing is placed
+  while a vault cannot be reached. Settings > Storage compares the list with the vaults and lets an administrator make
+  the list follow the vaults.
+- `vaulty-recover` goes through every paired vault: `--vaults <file>` reads the recovery file from Settings > Storage
+  (one read-only certificate per vault), or `--vault`, `--vault-thumbprint` and `--vault-certificate` are given once
+  per vault. Every vault is asked whether it holds the tenant and the one that does is read; none or several is refused.
 
 ### Changed
 
@@ -155,6 +173,9 @@ All notable changes to this project are documented in this file. The format foll
 - The web service may now read and remove exports on the staging disk.
 - Garbage collection on a vault reads with the reader certificate (the garbage-collection certificate may only list,
   delete and shred) and lets the vault decide, from its own claims, which stored objects may go.
+
+- The vault recovery download in Settings > Storage is now a recovery file with the read-only certificate of every
+  paired vault, instead of one certificate.
 
 ### Fixed
 

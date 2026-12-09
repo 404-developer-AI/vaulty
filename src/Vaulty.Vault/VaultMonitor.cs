@@ -10,7 +10,7 @@ namespace Vaulty.Vault;
 /// </summary>
 public sealed class VaultMonitor(
     TrustedClock clock, ReleaseService releases, AlarmService alarms, MetadataStore metadata, ITimeServerClient timeServers,
-    VaultOptions options, IPoolInspector pools, ILogger<VaultMonitor> logger, ILoginWatcher? logins = null) : BackgroundService
+    VaultOptions options, IPoolInspector pools, ILogger<VaultMonitor> logger, ILoginWatcher? logins = null, IDiskSpace? disk = null) : BackgroundService
 {
     public const int MinimumAgreeingTimeServers = 3;
     private static readonly TimeSpan TimeServerInterval = TimeSpan.FromHours(1);
@@ -120,8 +120,8 @@ public sealed class VaultMonitor(
 
     private int DiskUsedPercent()
     {
-        var drive = new DriveInfo(Path.GetFullPath(options.DataRoot));
-        return drive.TotalSize == 0 ? 0 : (int)(100 - drive.AvailableFreeSpace * 100 / drive.TotalSize);
+        var (free, total) = (disk ?? new DriveDiskSpace(options)).Measure();
+        return total == 0 ? 0 : (int)(100 - free * 100 / total);
     }
 
     private void CheckDisk()

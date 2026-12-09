@@ -30,10 +30,59 @@ public interface IBackupStorage
     /// the garbage-collection certificate may only list and delete: there it reads with the reader certificate.
     /// </summary>
     Task<IObjectStore> ReadStoreAsync(CancellationToken cancellationToken = default) => WorkerStoreAsync(cancellationToken);
+
+    /// <summary>
+    /// The store of one tenant's backup data. With vaults that is the tenant's own vault; the workers place a tenant that no
+    /// vault holds yet at its first write, the other identities see such a tenant as empty. Other storage has one store.
+    /// </summary>
+    Task<IObjectStore> TenantStoreAsync(Guid tenantId, CancellationToken cancellationToken = default) => WorkerStoreAsync(cancellationToken);
+
+    /// <summary>Like <see cref="ReadStoreAsync"/>, for one tenant (see <see cref="TenantStoreAsync"/>).</summary>
+    Task<IObjectStore> TenantReadStoreAsync(Guid tenantId, CancellationToken cancellationToken = default) => ReadStoreAsync(cancellationToken);
+}
+
+/// <summary>
+/// The stores of the paired vaults, one per vault and vault role, each reporting a refusal for an unknown tenant to the
+/// placement. Shared by the backup storage of every identity.
+/// </summary>
+public sealed class VaultStores(StorageClientFactory factory, VaultPlacement placement)
+{
+    private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly Dictionary<(Guid Vault, string Role, string Thumbprint), PlacementGuardedStore> _stores = [];
+
+    public VaultPlacement Placement => placement;
+
+    /// <summary>
+    /// The store of a tenant's vault as one vault role. <paramref name="place"/>: place a tenant no vault holds yet (workers
+    /// only); otherwise such a tenant gets an empty store.
+    /// </summary>
+    public async Task<IObjectStore> ForTenantAsync(Guid tenantId, string vaultRole, bool place, CancellationToken cancellationToken)
+    {
+        var vault = await placement.VaultOfAsync(tenantId, place, cancellationToken).ConfigureAwait(false);
+        return vault is null ? EmptyTenantStore.Instance : await ForVaultAsync(vault, vaultRole, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IObjectStore> ForVaultAsync(VaultSettings vault, string vaultRole, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(vault);
+        var key = (vault.Id, vaultRole, vault.Certificates.TryGetValue(vaultRole, out var t) ? t : "");
+        await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_stores.TryGetValue(key, out var store)) return store;
+            store = new PlacementGuardedStore(await factory.CreateVaultStoreAsync(vault, vaultRole, cancellationToken).ConfigureAwait(false), vault, placement);
+            _stores[key] = store;
+            return store;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
 }
 
 /// <summary>The backup bucket through one storage identity: the worker identity by default, the garbage-collection identity in the gc service.</summary>
-public sealed class S3BackupStorage(StorageClientFactory factory, StorageRole role = StorageRole.Worker) : IBackupStorage
+public sealed class S3BackupStorage(StorageClientFactory factory, StorageRole role = StorageRole.Worker, VaultStores? vaults = null) : IBackupStorage
 {
     private readonly SemaphoreSlim _lock = new(1, 1);
     private readonly Dictionary<StorageRole, (string AccessKeyId, IObjectStore Store)> _cached = [];
@@ -46,10 +95,32 @@ public sealed class S3BackupStorage(StorageClientFactory factory, StorageRole ro
         return await StoreAsync(settings is { IsVault: true } && role == StorageRole.Gc ? StorageRole.Api : role, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<IObjectStore> TenantStoreAsync(Guid tenantId, CancellationToken cancellationToken = default)
+    {
+        var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false);
+        if (settings is not { IsVault: true }) return await WorkerStoreAsync(cancellationToken).ConfigureAwait(false);
+        return await Vaults().ForTenantAsync(tenantId, VaultSettings.RoleOf(role), place: role == StorageRole.Worker, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IObjectStore> TenantReadStoreAsync(Guid tenantId, CancellationToken cancellationToken = default)
+    {
+        var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false);
+        if (settings is not { IsVault: true }) return await ReadStoreAsync(cancellationToken).ConfigureAwait(false);
+        // Garbage collection may only list and delete on a vault: it reads with the reader certificate.
+        var readRole = role == StorageRole.Gc ? StorageRole.Api : role;
+        return await Vaults().ForTenantAsync(tenantId, VaultSettings.RoleOf(readRole), place: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    private VaultStores Vaults() => vaults ?? throw new InvalidOperationException("The storage is a vault, but this service was set up without vault placement.");
+
     private async Task<IObjectStore> StoreAsync(StorageRole storeRole, CancellationToken cancellationToken)
     {
         var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false)
                        ?? throw new InvalidOperationException("Object storage is not configured.");
+        if (settings.IsVault)
+        {
+            throw new InvalidOperationException("With vaults every tenant has its own vault; this call needs the tenant (TenantStoreAsync).");
+        }
         var keyId = settings.Identities[storeRole].AccessKeyId;
         await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -90,7 +161,7 @@ public sealed class TenantKeyProvider(NpgsqlDataSource dataSource, IMasterKeySou
             try
             {
                 using var wrapper = new SoftwareKeyWrapper(key, masterKey.Version);
-                var service = new TenantKeyService(wrapper, await storage.WorkerStoreAsync(cancellationToken).ConfigureAwait(false), clock);
+                var service = new TenantKeyService(wrapper, await storage.TenantStoreAsync(tenantId, cancellationToken).ConfigureAwait(false), clock);
                 await using (var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false))
                 {
                     var (exists, destroyed) = await session.Connection.QuerySingleAsync<(bool, bool)>(new CommandDefinition(

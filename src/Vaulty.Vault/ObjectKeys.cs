@@ -63,6 +63,17 @@ public static class ObjectKeys
         return segments.Length >= 4 && segments[0] == "tenants" && segments[2] == "keys" && Guid.TryParseExact(segments[1], "D", out tenant);
     }
 
+    /// <summary>The tenant of a key or prefix below <c>tenants/{tenant}/</c>; null for anything else (also for "tenants/" itself).</summary>
+    public static Guid? TenantOf(string? keyOrPrefix)
+    {
+        if (keyOrPrefix is null || !keyOrPrefix.StartsWith("tenants/", StringComparison.Ordinal)) return null;
+        var rest = keyOrPrefix.AsSpan(8);
+        var end = rest.IndexOf('/');
+        var segment = end < 0 ? rest : rest[..end];
+        // A prefix that stops inside the tenant id ("tenants/ab") names no single tenant; only a whole id does.
+        return Guid.TryParseExact(segment, "D", out var tenant) ? tenant : null;
+    }
+
     /// <summary>The prefix of a tenant's key files.</summary>
     public static string KeyPrefix(Guid tenantId) => $"tenants/{tenantId:D}/keys/";
 

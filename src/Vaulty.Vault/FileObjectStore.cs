@@ -295,6 +295,12 @@ public sealed class FileObjectStore
                 sha = await SHA256.HashDataAsync(file, cancellationToken).ConfigureAwait(false);
             }
             _metadata.AddObject(new VaultObject(relative, size, sha, new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero), false));
+            // A file on disk is data this vault holds: its tenant is one of this vault's tenants (unless it left; then the
+            // file is a leftover the vault will not serve).
+            if (ObjectKeys.TenantOf(relative) is { } tenant && tenant != MetadataStore.ProbeTenant && _metadata.FindTenant(tenant) is null)
+            {
+                _metadata.AdmitTenant(tenant, _clock.GetUtcNow(), "recovered from files");
+            }
             recorded++;
         }
 

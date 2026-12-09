@@ -161,7 +161,7 @@ public sealed class DriveActivities(NpgsqlDataSource dataSource, GraphServices g
         {
             var repositoryKeys = await keys.GetAsync(input.OrganizationId, input.TenantId, ct);
             var policy = await PolicyResolver.ForObjectAsync(dataSource, input.OrganizationId, input.TenantId, input.ProtectedObjectId, ct);
-            var writer = new RepositoryWriter(await storage.WorkerStoreAsync(ct), repositoryKeys, new PostgresChunkIndex(dataSource, input.OrganizationId, input.TenantId),
+            var writer = new RepositoryWriter(await storage.TenantStoreAsync(input.TenantId, ct), repositoryKeys, new PostgresChunkIndex(dataSource, input.OrganizationId, input.TenantId),
                 new RepositoryWriterOptions { LockUntil = policy.LockUntil(clock.GetUtcNow()), PackTargetSize = 32 * 1024 * 1024 });
             var files = changed.Where(c => c.File is not null).ToList();
             var permissions = await Drive.PermissionsAsync(graphContext, driveId, files.Where(f => f.Shared is not null).Select(f => f.Id).ToList(), ct);
@@ -256,7 +256,7 @@ public sealed class DriveActivities(NpgsqlDataSource dataSource, GraphServices g
         var policy = await PolicyResolver.ForObjectAsync(dataSource, input.OrganizationId, input.TenantId, input.ProtectedObjectId, ct);
         // Items under a deleted folder and versions of a deleted file leave the snapshot with their parent.
         await store.StageOrphanRemovalsAsync(input.Target, [rootId], ct);
-        var objectStore = await storage.WorkerStoreAsync(ct);
+        var objectStore = await storage.TenantStoreAsync(input.TenantId, ct);
         var index = new PostgresChunkIndex(dataSource, input.OrganizationId, input.TenantId);
         var writer = new RepositoryWriter(objectStore, repositoryKeys, index, new RepositoryWriterOptions { LockUntil = policy.LockUntil(clock.GetUtcNow()) });
         var result = await store.CommitAsync(input.Target, repositoryKeys, writer, new RepositoryReader(objectStore, repositoryKeys, index), [],

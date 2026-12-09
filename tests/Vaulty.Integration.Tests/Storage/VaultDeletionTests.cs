@@ -50,17 +50,17 @@ internal sealed class TestVaultControl(LocalVault vault, IReadOnlyDictionary<str
 
     public Task<bool> IsVaultAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
 
-    public Task<TimeSpan> ReleaseWaitAsync(CancellationToken cancellationToken = default) =>
+    public Task<TimeSpan> ReleaseWaitAsync(Guid tenantId, CancellationToken cancellationToken = default) =>
         WithAsync(VaultRoleNames.Reader, async api => TimeSpan.FromDays((await api.StatusAsync(cancellationToken)).ReleaseWaitDays));
 
     public Task<ReleaseDto> RequestReleaseAsync(Guid tenantId, Guid? protectedObjectId, CancellationToken cancellationToken = default) =>
         WithAsync(VaultRoleNames.Admin, api => api.RequestReleaseAsync(tenantId, protectedObjectId, cancellationToken));
 
-    public Task<ReleaseDto?> CancelReleaseAsync(long releaseId, CancellationToken cancellationToken = default) =>
+    public Task<ReleaseDto?> CancelReleaseAsync(Guid tenantId, long releaseId, CancellationToken cancellationToken = default) =>
         WithAsync(VaultRoleNames.Admin, api => api.CancelReleaseAsync(releaseId, cancellationToken));
 
-    public Task<IReadOnlyList<ReleaseDto>> ReleasesAsync(CancellationToken cancellationToken = default) =>
-        WithAsync(VaultRoleNames.Reader, api => api.ReleasesAsync(cancellationToken));
+    public Task<IReadOnlyList<ReleaseDto>> ReleasesAsync(Guid tenantId, CancellationToken cancellationToken = default) =>
+        WithAsync(VaultRoleNames.Reader, async api => (IReadOnlyList<ReleaseDto>)(await api.ReleasesAsync(cancellationToken)).Where(r => r.TenantId == tenantId).ToList());
 
     public Task SetLegalHoldAsync(Guid tenantId, Guid? protectedObjectId, bool hold, CancellationToken cancellationToken = default) =>
         WithAsync(VaultRoleNames.Admin, async api =>
@@ -110,6 +110,8 @@ internal sealed class VaultHistory : IAsyncDisposable
         var reader = new VaultObjectStore(vault.Connection(certificates[VaultRoleNames.Reader]));
         var gc = new VaultObjectStore(vault.Connection(certificates[VaultRoleNames.Gc]));
         var history = new History(db, clock, worker, new RoleStorage(worker, worker));
+        // The tenant was placed on this vault, as Vaulty does at its first backup.
+        vault.Metadata.AdmitTenant(history.Tenant, clock.GetUtcNow(), "test");
         var result = new VaultHistory(vault, clock, volumes, history, reader, gc, new TestVaultControl(vault, certificates));
         result._owned.AddRange([worker, reader, gc, .. certificates.Values]);
         return result;
@@ -188,10 +190,10 @@ public sealed class VaultDeletionTests(PostgresDatabase db) : IClassFixture<Post
         // A request is a release of the whole protected object on the vault; withdrawing cancels it there.
         Assert.False(await service.RequestDeletionAsync(admin, true, history.Tenant, [a], null));
         var firstRelease = await owner.ExecuteScalarAsync<long>("SELECT data_deletion_release_id FROM vaulty.protected_objects WHERE id = @a", new { a });
-        var pending = (await test.Control.ReleasesAsync()).Single(r => r.Id == firstRelease);
+        var pending = (await test.Control.ReleasesAsync(history.Tenant)).Single(r => r.Id == firstRelease);
         Assert.Equal(("protected-object", a, "pending"), (pending.Kind, pending.ProtectedObjectId!.Value, pending.Status));
         Assert.Equal(1, await service.WithdrawDeletionAsync(admin, history.Tenant, [a]));
-        Assert.Equal("cancelled", (await test.Control.ReleasesAsync()).Single(r => r.Id == firstRelease).Status);
+        Assert.Equal("cancelled", (await test.Control.ReleasesAsync(history.Tenant)).Single(r => r.Id == firstRelease).Status);
         Assert.False(await service.RequestDeletionAsync(admin, true, history.Tenant, [a], null));
         Assert.Equal(1, await owner.ExecuteScalarAsync<int>(
             "SELECT count(*) FROM vaulty.alerts WHERE tenant_id = @tenant AND kind = @kind AND resolved_at IS NULL",
@@ -241,7 +243,7 @@ public sealed class VaultDeletionTests(PostgresDatabase db) : IClassFixture<Post
 
         var holds = new Vaulty.Infrastructure.Retention.LegalHold(api, test.Control);
         await holds.SetForObjectAsync(admin, a, hold: true);
-        Assert.Equal("stopped", (await test.Control.ReleasesAsync()).Single(r => r.Id == release).Status);
+        Assert.Equal("stopped", (await test.Control.ReleasesAsync(history.Tenant)).Single(r => r.Id == release).Status);
         Assert.Null(await owner.ExecuteScalarAsync<DateTime?>("SELECT data_deletion_at FROM vaulty.protected_objects WHERE id = @a", new { a }));
         Assert.Contains("backup.data_deletion_stopped", await AuditAsync(owner, "backup.data", $"tenant:{history.Tenant}"));
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.RequestDeletionAsync(admin, true, history.Tenant, [a], null));
@@ -250,7 +252,7 @@ public sealed class VaultDeletionTests(PostgresDatabase db) : IClassFixture<Post
         Assert.Single(test.Vault.Metadata.ListLegalHolds(), h => h.Tenant == history.Tenant && h.ProtectedObject == a);
         await holds.SetForObjectAsync(admin, a, hold: false);
         Assert.Empty(test.Vault.Metadata.ListLegalHolds());
-        Assert.Equal("stopped", (await test.Control.ReleasesAsync()).Single(r => r.Id == release).Status);
+        Assert.Equal("stopped", (await test.Control.ReleasesAsync(history.Tenant)).Single(r => r.Id == release).Status);
     }
 
     [PostgresFact]

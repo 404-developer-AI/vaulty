@@ -70,8 +70,8 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
     {
         var runId = Guid.CreateVersion7();
         var now = clock.GetUtcNow();
-        var store = await storage.WorkerStoreAsync(cancellationToken).ConfigureAwait(false);
-        var readStore = await storage.ReadStoreAsync(cancellationToken).ConfigureAwait(false);
+        var store = await storage.TenantStoreAsync(tenantId, cancellationToken).ConfigureAwait(false);
+        var readStore = await storage.TenantReadStoreAsync(tenantId, cancellationToken).ConfigureAwait(false);
         var onVault = vault is not null && await vault.IsVaultAsync(cancellationToken).ConfigureAwait(false);
         var tenantRow = await TenantRowAsync(organizationId, tenantId, cancellationToken).ConfigureAwait(false);
         if (tenantRow.PurgedAt is not null) return new GcReport(runId, dryRun, "succeeded", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, []);
@@ -112,7 +112,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         var tenantReleasedNow = false;
         if (onVault)
         {
-            releases = await vault!.ReleasesAsync(cancellationToken).ConfigureAwait(false);
+            releases = await vault!.ReleasesAsync(tenantId, cancellationToken).ConfigureAwait(false);
             if (tenantRow is { State: "deletion_requested", ReleaseId: { } releaseId } && releases.Any(r => r.Id == releaseId && r.Status == "applied"))
             {
                 tenantReleasedNow = true;

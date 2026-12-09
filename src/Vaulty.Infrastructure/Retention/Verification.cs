@@ -43,7 +43,7 @@ public sealed class VerificationService(NpgsqlDataSource dataSource, IBackupStor
         var now = clock.GetUtcNow();
         var failures = new List<VerificationFailure>();
         var repositoryKeys = await keys.GetAsync(organizationId, tenantId, cancellationToken).ConfigureAwait(false);
-        var store = await storage.WorkerStoreAsync(cancellationToken).ConfigureAwait(false);
+        var store = await storage.TenantReadStoreAsync(tenantId, cancellationToken).ConfigureAwait(false);
         var reader = new RepositoryReader(store, repositoryKeys, new PostgresChunkIndex(dataSource, organizationId, tenantId));
 
         List<(Guid Id, string ObjectKey)> packs;
