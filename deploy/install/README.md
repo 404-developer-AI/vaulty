@@ -115,6 +115,35 @@ compose/                 Temporal + Valkey Compose file (the only containers)
 report.template.txt      installation report template
 ```
 
+## A vault (own storage server)
+
+A vault is a separate host with its own disks that only stores backup data for Vaulty. It is installed with the same
+script and an answers file; there is no interactive wizard for it, because every disk it names is wiped.
+
+```
+sudo bash get-vaulty.sh --answers /root/vault-answers.yaml
+```
+
+Start from `vault-answers.example.yaml`. The disks must be whole and empty (`wipefs -a` clears old signatures), their
+number a multiple of the group width (six by default: one RAID-Z2 group per six disks), and the system disk is never
+one of them. `listen_address` is the vault's address on the storage network, `allow_from` the address or network of
+the Vaulty host; nothing else can reach the vault. A vault needs its own alarm channel, mail or an `https://` webhook,
+that does not depend on Vaulty.
+
+What the installer sets up:
+
+- the ZFS pool `vaulty` with datasets for objects, key volumes and state; compression and deduplication are off;
+- the storage service `vaulty-vault` with a strict systemd sandbox, the seal helper with its one capability, the key
+  helper as a unit only the storage service may start;
+- snapshots of the pool every hour (kept 48 hours) and every day (kept 30 days), and a scrub every week or month; a
+  snapshot that disappears, a scrub that finds damage and a sign-in on the console raise an alarm;
+- a firewall that lets in only the storage port from `allow_from`, time from several NTP sources, SSH off.
+
+At the end the console shows a pairing code; enter it in the Vaulty portal to pair the vault. A new code is made on the
+console with `vaulty vault pair`. Maintenance happens on the console only: `vaulty status`, `vaulty doctor`,
+`vaulty update` (with automatic rollback) and `vaulty vault events | releases | clock | release-wait | clients`.
+`vaulty uninstall --purge` removes the software and exports the pool; it never destroys backup data.
+
 ## CLI
 
 ```
@@ -126,6 +155,7 @@ vaulty master-key restore
 vaulty db backup-now | verify | restore --target-time <ts>
 vaulty logs [unit] [--since <ts>]
 vaulty uninstall [--purge --confirm <hostname>]
+vaulty vault pair | events [n] | releases | clock | release-wait | clients | snapshot     (on a vault)
 ```
 
 Every installation step is idempotent; after a failure, fix the cause and run `vaulty install --resume`. An update

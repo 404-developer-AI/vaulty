@@ -1,0 +1,34 @@
+# Answers for a vault: the storage server that holds Vaulty's backup data (profile vault).
+#   sudo install -m 0600 -o root -g root vault-answers.yaml /root/vault-answers.yaml
+#   sudo vaulty install --answers /root/vault-answers.yaml        (or get-vaulty.sh --answers ...)
+# Install at the vault's console: SSH is switched off at the end of the installation.
+# The file is deleted after a successful installation. All values below are examples.
+
+profile: vault
+environment: production
+fqdn: vault1.example.com
+timezone: Europe/Brussels
+
+vault:
+  # Whole, empty disks behind an HBA (no hardware RAID), in RAID-Z2 groups of group_width disks.
+  disks: /dev/sdb /dev/sdc /dev/sdd /dev/sde /dev/sdf /dev/sdg /dev/sdh /dev/sdi /dev/sdj /dev/sdk /dev/sdl /dev/sdm
+  group_width: 6
+  # The vault's address on the storage network, and the Vaulty host(s) that may connect (addresses or networks).
+  listen_address: 10.20.0.10
+  port: 8475
+  allow_from: 10.20.0.5
+  # monthly (the first Saturday) or weekly (every Saturday), at 06:00.
+  scrub: monthly
+  # Independent time servers (at least three).
+  time_servers: time.cloudflare.com ntp.ubuntu.com 0.pool.ntp.org 1.pool.ntp.org
+
+# The vault's own alarm channel, independent of Vaulty: mail, a webhook, or both.
+alarms:
+  mail_to: storage-alarms@example.com
+  mail_from: vault1@example.com
+  smtp_host: smtp.example.com
+  smtp_port: 587
+  smtp_security: starttls
+  smtp_username: vault1@example.com
+  smtp_password: "example-password"
+  # webhook: https://alarms.example.com/vaulty-vault

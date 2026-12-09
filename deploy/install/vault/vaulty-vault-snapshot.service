@@ -1,0 +1,14 @@
+# The vault's own ZFS snapshots: every hour (kept 48 hours) and every day (kept 30 days), with the list the storage
+# service checks for snapshots deleted by someone else.
+[Unit]
+Description=Vaulty Vault ZFS snapshots
+After=zfs-mount.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vaulty/current/bin/vaulty vault snapshot
+Environment=DOTNET_EnableDiagnostics=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+UMask=0022

@@ -1,0 +1,11 @@
+# A scrub reads every block of the pool and checks it against its checksum; the storage service reports what it finds.
+[Unit]
+Description=Vaulty Vault scrub of the storage pool
+After=zfs-mount.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/zpool scrub vaulty
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes

@@ -30,11 +30,19 @@ public sealed class VaultOptions
     public string SealHelper { get; set; } = "";
 
     /// <summary>
-    /// The command that runs the key helper (for example <c>/usr/bin/sudo -n /opt/vaulty-vault/bin/vaulty-vault-keys</c>),
-    /// which gives each tenant's key files a ZFS dataset of their own. Empty keeps key files on the data volume, which is
-    /// only for development and tests: shredding a tenant then cannot reach the copies in the pool's snapshots.
+    /// The command that runs the key helper as root (for example through sudo), which gives each tenant's key files a ZFS
+    /// dataset of their own. An installed vault uses <see cref="KeyHelperUnit"/> instead. With neither, key files stay
+    /// on the data volume, which is only for development and tests: shredding a tenant then cannot reach the copies in
+    /// the pool's snapshots.
     /// </summary>
     public string KeyHelper { get; set; } = "";
+
+    /// <summary>
+    /// The systemd template unit that runs the key helper as root, outside this service (for example
+    /// <c>vaulty-vault-keys</c>, started as <c>vaulty-vault-keys@create-{tenant}.service</c>; a polkit rule set up by the
+    /// installer lets the service user start exactly those units). Takes precedence over <see cref="KeyHelper"/>.
+    /// </summary>
+    public string KeyHelperUnit { get; set; } = "";
 
     /// <summary>Host name in the generated server certificate.</summary>
     public string ServerName { get; set; } = Environment.MachineName;
@@ -47,6 +55,22 @@ public sealed class VaultOptions
 
     /// <summary>Independent time servers; at least three must agree to confirm the clock after a restart.</summary>
     public string[] TimeServers { get; set; } = ["time.cloudflare.com", "time.google.com", "ntp.ubuntu.com", "pool.ntp.org"];
+
+    /// <summary>
+    /// The list of ZFS snapshots the snapshot schedule made and has not pruned yet, one name per line, kept by root
+    /// (written by <c>vaulty vault snapshot</c>). A listed snapshot that no longer exists was deleted by someone else: an
+    /// alarm. Empty turns the check off (development).
+    /// </summary>
+    public string SnapshotLedger { get; set; } = "";
+
+    /// <summary>The datasets whose snapshots the ledger check expects (the pool's own datasets, not the tenants' key volumes).</summary>
+    public string[] SnapshotDatasets { get; set; } = [];
+
+    /// <summary>
+    /// Where the metadata database is copied every hour (a dataset on the pool, so the pool's snapshots hold the copies).
+    /// Empty turns the copy off (development).
+    /// </summary>
+    public string MetadataCopyDirectory { get; set; } = "";
 
     /// <summary>The vault's own alarm channel, independent of Vaulty.</summary>
     public AlarmOptions Alarms { get; set; } = new();

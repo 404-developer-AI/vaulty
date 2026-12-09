@@ -207,6 +207,32 @@ jobs:
               --setenv=Logging__LogLevel__Default=Debug "$bin" 2>&1 | tail -60 || true
           done
 
+  vault-installer:
+    name: vault installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+
+      # The runner image's own services would listen beside the storage port, which vaulty doctor reports.
+      - name: Clean runner
+        run: |
+          sudo systemctl stop mysql nginx apache2 2>/dev/null || true
+          df -h /
+
+      - name: Install a vault on file-backed ZFS disks, doctor, alarms, update, rollback, uninstall
+        run: bash deploy/ci/vault-installer-test.sh
+
+      - name: Journal on failure
+        if: failure()
+        run: sudo journalctl -u 'vaulty-vault*' -u chrony -u polkit --since "-30min" --no-pager | tail -300
+
   shell:
     name: shell scripts
     runs-on: ubuntu-24.04

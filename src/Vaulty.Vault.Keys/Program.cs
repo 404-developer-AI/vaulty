@@ -1,6 +1,7 @@
 using Vaulty.Vault;
 
 // vaulty-vault-keys create|release|cancel|destroy <tenant id>
+// vaulty-vault-keys <verb>-<tenant id>      the same, as the instance of the unit vaulty-vault-keys@.service
 //
 // Manages the key volume of one tenant: a ZFS dataset of its own, with its own snapshots, mounted where the vault keeps
 // the tenant's key files. Destroying it removes the key files and every snapshot of them at once (crypto-shredding), and
@@ -14,6 +15,11 @@ if (!OperatingSystem.IsLinux())
     Console.Error.WriteLine("vaulty-vault-keys runs on Linux only.");
     return 2;
 }
+// The systemd unit passes its instance name, "<verb>-<tenant id>", as one argument.
+if (args.Length == 1 && args[0].IndexOf('-', StringComparison.Ordinal) is > 0 and var dash)
+{
+    args = [args[0][..dash], args[0][(dash + 1)..]];
+}
 if (args.Length != 2)
 {
     Console.Error.WriteLine("Usage: vaulty-vault-keys create|release|cancel|destroy <tenant id>");
@@ -21,7 +27,7 @@ if (args.Length != 2)
 }
 if (Environment.UserName != "root")
 {
-    Console.Error.WriteLine("vaulty-vault-keys runs as root (through its sudo rule).");
+    Console.Error.WriteLine("vaulty-vault-keys runs as root (as its systemd unit).");
     return 2;
 }
 const UnixFileMode Writable = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;

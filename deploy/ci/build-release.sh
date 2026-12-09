@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds a Vaulty release tarball for linux-x64:
-#   vaulty-<version>/bin/        self-contained services, CLI, migrations, Recover CLI and helper scripts
-#   vaulty-<version>/templates/  systemd, Caddy, PostgreSQL and report templates
+#   vaulty-<version>/bin/        self-contained services, CLI, migrations, Recover CLI, the vault's storage service and
+#                                helpers, and helper scripts
+#   vaulty-<version>/templates/  systemd, Caddy, PostgreSQL and report templates; vault/ for the profile vault
 #   vaulty-<version>/compose/    the Temporal/Valkey Compose file and images.json with pinned digests
 #   vaulty-<version>/release.json, SBOM (when available), LICENSE
 # and writes SHA256SUMS next to it. Used by the release workflow and by the installer test job.
@@ -26,15 +27,19 @@ mkdir -p "$DIR/bin" "$DIR/templates" "$DIR/compose" "$OUT"
 
 # Every executable shares one self-contained runtime in bin/ (identical framework files, one copy). Not trimmed: Blazor
 # and the reflection-based serializers are not trim-safe.
-for project in Vaulty.Web Vaulty.Api Vaulty.Workers Vaulty.Migrate Vaulty.Cli Vaulty.Recover; do
+for project in Vaulty.Web Vaulty.Api Vaulty.Workers Vaulty.Migrate Vaulty.Cli Vaulty.Recover Vaulty.Vault Vaulty.Vault.Keys; do
   dotnet publish "$ROOT/src/$project/$project.csproj" -c Release -r linux-x64 --self-contained true \
     -p:PublishTrimmed=false -p:Version="${VERSION%%-*}" -p:InformationalVersion="$VERSION" \
     -o "$DIR/bin" --nologo -v quiet
 done
+# The seal helper gets a file capability on a vault: one file of its own, whose code cannot be swapped beside it.
+dotnet publish "$ROOT/src/Vaulty.Vault.Seal/Vaulty.Vault.Seal.csproj" -c Release -r linux-x64 --self-contained true \
+  -p:PublishSingleFile=true -p:PublishTrimmed=false -p:Version="${VERSION%%-*}" -p:InformationalVersion="$VERSION" \
+  -o "$DIR/bin" --nologo -v quiet
 install -m 0755 "$ROOT/deploy/install/bin/vaulty-pgbackrest" "$DIR/bin/vaulty-pgbackrest"
 
-cp -r "$ROOT/deploy/install/systemd" "$ROOT/deploy/install/caddy" "$ROOT/deploy/install/postgres" "$DIR/templates/"
-cp "$ROOT/deploy/install/report.template.txt" "$ROOT/deploy/install/answers.example.yaml" "$DIR/templates/"
+cp -r "$ROOT/deploy/install/systemd" "$ROOT/deploy/install/caddy" "$ROOT/deploy/install/postgres" "$ROOT/deploy/install/vault" "$DIR/templates/"
+cp "$ROOT/deploy/install/report.template.txt" "$ROOT/deploy/install/answers.example.yaml" "$ROOT/deploy/install/vault-answers.example.yaml" "$DIR/templates/"
 cp "$ROOT/deploy/install/compose/temporal.compose.yml" "$DIR/compose/"
 cp "$ROOT/LICENSE" "$DIR/"
 

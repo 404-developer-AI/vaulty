@@ -1,0 +1,64 @@
+# Vaulty Vault storage service. Rendered by the installer (profile vault).
+[Unit]
+Description=Vaulty Vault storage service
+After=network-online.target zfs-mount.service chrony.service
+Wants=network-online.target
+Requires=zfs-mount.service
+RequiresMountsFor=/srv/vaulty-vault/objects /srv/vaulty-vault/state
+
+[Service]
+Type=notify
+User=vaulty-vault
+Group=vaulty-vault
+WorkingDirectory=/opt/vaulty/current/bin
+ExecStart=/opt/vaulty/current/bin/vaulty-vault serve
+Environment=DOTNET_EnableDiagnostics=0
+# Configuration in /etc/vaulty-vault/vault.json (readable by this service only); no secret on the command line or in the environment.
+
+ReadWritePaths=/srv/vaulty-vault/objects /srv/vaulty-vault/state /var/lib/vaulty-vault
+
+# Hardening. Two things are deliberately allowed, and only these:
+# - the seal helper's file capability: NoNewPrivileges stays off, and the bounding set holds CAP_LINUX_IMMUTABLE and
+#   nothing else, so no program this service starts can ever gain another capability;
+# - the ZFS control device, to read the pool's state and snapshots.
+# Key volumes are made by the root unit vaulty-vault-keys@.service, started through a polkit rule, not by this service.
+NoNewPrivileges=no
+CapabilityBoundingSet=CAP_LINUX_IMMUTABLE
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+DevicePolicy=closed
+DeviceAllow=/dev/zfs rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+KeyringMode=private
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+UMask=0077
+LimitCORE=0
+# .NET's JIT needs writable+executable mappings.
+MemoryDenyWriteExecute=no
+
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=120
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

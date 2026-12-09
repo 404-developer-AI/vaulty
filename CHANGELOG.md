@@ -122,6 +122,28 @@ All notable changes to this project are documented in this file. The format foll
 - `vaulty doctor` shows the three disks, their use and growth, and reports a disk above a threshold, one that fills
   within 60 days and a host that keeps its database or work space on the system disk.
 - A migration path from one disk to three in the installation guide (`deploy/install/README.md`).
+- Installer profile `vault`: `vaulty install` with an answers file (`deploy/install/vault-answers.example.yaml`) sets up
+  an own storage server. It creates a ZFS pool of whole disks in RAID-Z2 groups (six disks per group by default), with
+  compression and deduplication off and datasets for the objects (record size 1M), the key volumes per tenant and the
+  vault's state; its metadata database stays on the system SSD and is copied to the pool every hour. Disks that are not
+  empty, the system disk, partitions and an existing pool are refused before anything changes.
+- Hardening of a vault: the storage service runs under systemd with a strict sandbox; the seal helper is the only
+  program with `CAP_LINUX_IMMUTABLE` and gets it again on every update. The firewall lets in only the storage port,
+  only from the addresses given, and lets out only DNS, time, package updates and the alarm channel. SSH is switched
+  off and masked, time comes from several independent NTP sources, no time or command port listens on the network.
+  The key helper runs as a root systemd unit that only the storage service may start.
+- Own ZFS snapshots of a vault (hourly, kept 48 hours; daily, kept 30 days) and a scrub every week or month. The
+  storage service raises an alarm over the vault's own channel (mail or webhook) when a snapshot disappears outside the
+  schedule, when the schedule stops, when a scrub repairs or finds damage, when a disk reports errors and when someone
+  signs in on the console.
+- The pairing code of a new vault is shown on the console at the end of the installation, never written to the report.
+- `vaulty doctor` on a vault checks the service and its sandbox score, the seal helper, the pool layout and its last
+  scrub, the dataset properties, the snapshots, the firewall, the listening ports, SSH, time and alarms that could not be
+  sent. `vaulty update` and the automatic rollback work as on the Vaulty host; `vaulty uninstall --purge` exports the
+  pool and never destroys it. New command `vaulty vault` (`pair`, `events`, `releases`, `clock`, `release-wait`,
+  `clients`, `snapshot`).
+- CI: installer test of the profile `vault` on Ubuntu 24.04 with twelve files as disks: install, checks, alarms for a
+  deleted snapshot and a damaging scrub, update, rollback and uninstall.
 
 ### Changed
 

@@ -45,7 +45,54 @@ public sealed class NoKeyVolumes : IKeyVolumes
     public Task DestroyAsync(Guid tenant, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
-/// <summary>Runs the key helper (<c>vaulty-vault-keys</c>, as root through a fixed sudo rule set up by the installer).</summary>
+/// <summary>
+/// Starts the key helper as a root systemd unit of its own, <c>{unit}@{verb}-{tenant}.service</c>, outside this
+/// service: the helper then mounts the tenant's key volume where the whole host sees it, and the service keeps a tight
+/// capability bounding set. A polkit rule set up by the installer allows the service user to start exactly these units.
+/// The unit's exit status tells a refusal (<see cref="KeyHelper.ExitRefused"/>) from a failure.
+/// </summary>
+public sealed class SystemdKeyVolumes(string unit, ICommandRunner runner) : IKeyVolumes
+{
+    private readonly ConcurrentDictionary<Guid, bool> _ensured = new();
+
+    public bool Enabled => true;
+
+    public async Task EnsureAsync(Guid tenant, CancellationToken cancellationToken)
+    {
+        if (_ensured.ContainsKey(tenant)) return;
+        await RunAsync("create", tenant, cancellationToken).ConfigureAwait(false);
+        _ensured[tenant] = true;
+    }
+
+    public Task ReleaseAsync(Guid tenant, CancellationToken cancellationToken) => RunAsync("release", tenant, cancellationToken);
+
+    public Task CancelAsync(Guid tenant, CancellationToken cancellationToken) => RunAsync("cancel", tenant, cancellationToken);
+
+    public async Task DestroyAsync(Guid tenant, CancellationToken cancellationToken)
+    {
+        await RunAsync("destroy", tenant, cancellationToken).ConfigureAwait(false);
+        _ensured.TryRemove(tenant, out _);
+    }
+
+    public static string UnitName(string unit, string verb, Guid tenant) => $"{unit}@{verb}-{tenant:D}.service";
+
+    private async Task RunAsync(string verb, Guid tenant, CancellationToken cancellationToken)
+    {
+        var name = UnitName(unit, verb, tenant);
+        // A oneshot unit: systemctl start returns when the helper has finished, and fails when it failed.
+        var started = await runner.RunAsync("systemctl", ["start", name], cancellationToken).ConfigureAwait(false);
+        if (started.ExitCode == 0) return;
+        var shown = await runner.RunAsync("systemctl", ["show", "-p", "ExecMainStatus", "--value", name], cancellationToken).ConfigureAwait(false);
+        var status = int.TryParse(shown.Output.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var s) ? s : -1;
+        if (status == KeyHelper.ExitRefused)
+        {
+            throw new KeyVolumeRefusedException($"The key helper refused '{verb}' for tenant {tenant:D}: its own waiting period has not passed (see journalctl -u {name}).");
+        }
+        throw new IOException($"The key helper failed '{verb}' for tenant {tenant:D} (status {status}): {started.Error.Trim()} (see journalctl -u {name}).");
+    }
+}
+
+/// <summary>Runs the key helper as a command (<c>vaulty-vault-keys</c> as root, for example through sudo). Kept for development set-ups.</summary>
 public sealed class HelperKeyVolumes(string command) : IKeyVolumes
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromMinutes(2);
@@ -141,7 +188,7 @@ public interface ICommandRunner
 }
 
 /// <summary>
-/// The work of <c>vaulty-vault-keys</c>: create, release, cancel and destroy the key volume of one tenant. It takes a
+/// The work of <c>vaulty-vault-keys</c>: create (or mount again), release, cancel and destroy the key volume of one tenant. It takes a
 /// tenant id and nothing else from its caller; the dataset, mount point, owner and waiting period come from its own
 /// configuration. The start of a release is a user property on the dataset, which the storage service cannot change.
 /// </summary>
@@ -165,7 +212,14 @@ public sealed class KeyHelper(KeyHelperConfig config, ICommandRunner runner, Tim
         {
             case "create":
             {
-                if (exists) return 0;
+                if (exists)
+                {
+                    // A volume that exists but is not mounted (unmounted by hand) would let key files land beside it.
+                    var mounted = await ZfsAsync(["get", "-H", "-o", "value", "mounted", dataset], cancellationToken).ConfigureAwait(false);
+                    if (mounted.Output.Trim() == "yes") return 0;
+                    var mount = await ZfsAsync(["mount", dataset], cancellationToken).ConfigureAwait(false);
+                    return mount.ExitCode != 0 ? await FailAsync(error, "zfs mount", mount.Error).ConfigureAwait(false) : 0;
+                }
                 var mountpoint = $"{config.DataRoot}/tenants/{tenant:D}/keys";
                 var created = await ZfsAsync(["create", "-p", "-o", $"mountpoint={mountpoint}", "-o", "setuid=off", "-o", "exec=off", "-o", "devices=off", dataset],
                     cancellationToken).ConfigureAwait(false);

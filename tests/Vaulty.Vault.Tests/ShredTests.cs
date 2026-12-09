@@ -28,7 +28,10 @@ public sealed class ShredTests
                 case "list":
                     return Task.FromResult(Datasets.ContainsKey(name) ? (0, name + "\n", "") : (1, "", "dataset does not exist"));
                 case "create":
-                    Datasets[name] = new Dictionary<string, string>(StringComparer.Ordinal);
+                    Datasets[name] = new Dictionary<string, string>(StringComparer.Ordinal) { ["mounted"] = "yes" };
+                    return Task.FromResult((0, "", ""));
+                case "mount":
+                    Datasets[name]["mounted"] = "yes";
                     return Task.FromResult((0, "", ""));
                 case "get":
                     return Task.FromResult((0, Datasets[name].GetValueOrDefault(arguments[^2], "-") + "\n", ""));

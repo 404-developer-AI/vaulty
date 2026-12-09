@@ -1,0 +1,12 @@
+# Time of the vault, written by the Vaulty installer. Several independent sources; a source that disagrees with the
+# others is not used. The vault also keeps its own count of elapsed time and refuses jumps (see vaulty-vault clock).
+{{TIME_SERVER_LINES}}
+minsources 2
+makestep 1 3
+driftfile /var/lib/chrony/chrony.drift
+ntsdumpdir /var/lib/chrony
+logdir /var/log/chrony
+rtcsync
+# No time service for others and no command port on the network: chronyc talks over its local socket only.
+port 0
+cmdport 0

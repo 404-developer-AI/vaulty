@@ -136,6 +136,7 @@ public static class Reports
             Luks = install.TryGetProperty("Luks", out var l) && l.GetBoolean(),
             Workers = install.GetProperty("Workers").GetInt32(),
             AutoUpdate = Text("AutoUpdate") ?? "none",
+            Vault = install.TryGetProperty("Vault", out var vault) && vault.ValueKind == JsonValueKind.Object ? vault.Deserialize<VaultAnswers>() : null,
         };
         var host = await HostProbe.ReadAsync(shell, ct).ConfigureAwait(false);
         var release = shell.ReadLink(Paths.Current) ?? throw new InstallException($"{Paths.Current} is not a link to a release.");

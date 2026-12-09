@@ -69,7 +69,11 @@ public static class VaultServer
         builder.Services.AddSingleton<LockService>();
         builder.Services.AddSingleton<PairingService>();
         builder.Services.AddSingleton<IPoolInspector, ZpoolInspector>();
-        builder.Services.AddSingleton<IKeyVolumes>(string.IsNullOrEmpty(options.KeyHelper) ? new NoKeyVolumes() : new HelperKeyVolumes(options.KeyHelper));
+        builder.Services.AddSingleton<IKeyVolumes>(
+            !string.IsNullOrEmpty(options.KeyHelperUnit) ? new SystemdKeyVolumes(options.KeyHelperUnit, new ProcessCommandRunner())
+            : !string.IsNullOrEmpty(options.KeyHelper) ? new HelperKeyVolumes(options.KeyHelper)
+            : new NoKeyVolumes());
+        builder.Services.AddSingleton<ILoginWatcher, WhoLoginWatcher>();
         builder.Services.AddSingleton<ShredService>();
         builder.WebHost.ConfigureKestrel(kestrel =>
         {

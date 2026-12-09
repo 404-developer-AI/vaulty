@@ -1,0 +1,9 @@
+[Unit]
+Description=Vaulty Vault scrub of the storage pool, outside the backup window
+
+[Timer]
+OnCalendar={{SCRUB_CALENDAR}}
+Persistent=true
+
+[Install]
+WantedBy=timers.target

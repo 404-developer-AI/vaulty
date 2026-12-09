@@ -112,7 +112,13 @@ public sealed class FileObjectStore
             }
 
             // A tenant's key files go on its own key volume, created before the first one.
-            if (ObjectKeys.IsKeyFile(key, out var keyTenant)) await _keyVolumes.EnsureAsync(keyTenant, cancellationToken).ConfigureAwait(false);
+            if (ObjectKeys.IsKeyFile(key, out var keyTenant))
+            {
+                // The tenant's directory is made here, by the service, so it owns it; the key helper then adds only the
+                // mount point of the key volume inside it.
+                Directory.CreateDirectory(Path.Combine(_options.DataRoot, "tenants", keyTenant.ToString("D")));
+                await _keyVolumes.EnsureAsync(keyTenant, cancellationToken).ConfigureAwait(false);
+            }
             var directory = Path.GetDirectoryName(path)!;
             Directory.CreateDirectory(directory);
             try

@@ -1,0 +1,13 @@
+// Vaulty Vault: the storage service (user vaulty-vault) may start the units of its key helper, and nothing else.
+polkit.addRule(function (action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" || subject.user !== "vaulty-vault") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var unit = action.lookup("unit") || "";
+    var verb = action.lookup("verb") || "";
+    var pattern = /^vaulty-vault-keys@(create|release|cancel|destroy)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.service$/;
+    if (verb === "start" && pattern.test(unit)) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

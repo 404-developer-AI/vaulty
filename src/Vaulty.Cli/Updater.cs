@@ -24,6 +24,7 @@ public sealed class Updater(IHostShell shell, TextWriter log)
             await log.WriteLineAsync($"Vaulty {context.Version} is already installed.").ConfigureAwait(false);
             return 0;
         }
+        if (context.Answers.IsVault) return await UpdateVaultAsync(context, current, target, ct).ConfigureAwait(false);
         var notes = Paths.Join(target, "release.json");
         if (shell.FileExists(notes))
         {
@@ -83,6 +84,14 @@ public sealed class Updater(IHostShell shell, TextWriter log)
     {
         var context = await Reports.InstalledAsync(shell, log, ct).ConfigureAwait(false);
         var previous = shell.ReadLink(Paths.Previous) ?? throw new InstallException("There is no previous release to roll back to.");
+        if (context.Answers.IsVault)
+        {
+            await SwitchVaultAsync(context, previous, ct).ConfigureAwait(false);
+            var failures = await VaultHealth.CheckAsync(shell, HealthTimeout, ct).ConfigureAwait(false);
+            await log.WriteLineAsync(failures.Count == 0 ? $"Rolled back to {Path.GetFileName(previous)}; it is healthy."
+                : $"Rolled back to {Path.GetFileName(previous)}, but it is not healthy either: {string.Join("; ", failures)}").ConfigureAwait(false);
+            return failures.Count == 0 ? 0 : 1;
+        }
         await StopAsync(context.Workers, ct).ConfigureAwait(false);
         await RollBackAsync(context, previous, ct).ConfigureAwait(false);
         return 0;
@@ -100,6 +109,45 @@ public sealed class Updater(IHostShell shell, TextWriter log)
         await log.WriteLineAsync(failures.Count == 0
             ? $"Rolled back to {back.Version}; it is healthy."
             : $"Rolled back to {back.Version}, but it is not healthy either: {string.Join("; ", failures)}").ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A vault: the new release's seal helper gets its capability, the storage service stops (Vaulty retries what it was
+    /// writing), the release link switches, the units come from the new release, and the service starts and must answer
+    /// its health check; otherwise the previous release comes back.
+    /// </summary>
+    private async Task<int> UpdateVaultAsync(InstallContext context, string current, string target, CancellationToken ct)
+    {
+        await log.WriteLineAsync($"Updating the vault {context.Version} -> {Path.GetFileName(target)}").ConfigureAwait(false);
+        await VaultSteps.PrepareReleaseAsync(shell, target, ct).ConfigureAwait(false);
+        shell.Symlink(Paths.Previous, current);
+        await SwitchVaultAsync(context, target, ct).ConfigureAwait(false);
+        var failures = await VaultHealth.CheckAsync(shell, HealthTimeout, ct).ConfigureAwait(false);
+        if (failures.Count == 0)
+        {
+            foreach (var old in shell.ListDirectories(Paths.Releases).Where(r => r != target && r != current)) shell.DeleteDirectory(old);
+            shell.WriteFile($"{Paths.State}/version", Path.GetFileName(target) + "\n", UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            await log.WriteLineAsync($"The vault runs {Path.GetFileName(target)}; {context.Version} is kept for vaulty update --rollback.").ConfigureAwait(false);
+            return 0;
+        }
+        await log.WriteLineAsync("The new release failed its health check: " + string.Join("; ", failures)).ConfigureAwait(false);
+        var journal = await shell.RunAsync("journalctl", ["-u", VaultPaths.Service, "--since", "-5min", "-n", "40", "--no-pager"], cancellationToken: ct).ConfigureAwait(false);
+        await log.WriteLineAsync(Redaction.Apply(journal.Output)).ConfigureAwait(false);
+        await SwitchVaultAsync(context, current, ct).ConfigureAwait(false);
+        var back = await VaultHealth.CheckAsync(shell, HealthTimeout, ct).ConfigureAwait(false);
+        shell.WriteFile($"{Paths.State}/version", context.Version + "\n", UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        await log.WriteLineAsync(back.Count == 0 ? $"Rolled back to {context.Version}; it is healthy."
+            : $"Rolled back to {context.Version}, but it is not healthy either: {string.Join("; ", back)}").ConfigureAwait(false);
+        return 2;
+    }
+
+    private async Task SwitchVaultAsync(InstallContext context, string release, CancellationToken ct)
+    {
+        await shell.RunAsync("systemctl", ["stop", VaultPaths.Service], cancellationToken: ct).ConfigureAwait(false);
+        shell.Symlink(Paths.Current, release);
+        var next = new InstallContext(shell, context.Answers, context.Host, release, Path.GetFileName(release), log) { SignatureVerified = context.SignatureVerified };
+        await VaultSteps.InstallUnitsAsync(next, release, ct).ConfigureAwait(false);
+        await shell.RunAsync("systemctl", ["start", VaultPaths.Service], cancellationToken: ct).ConfigureAwait(false);
     }
 
     /// <summary>Workers first (they hand running activities back to Temporal), then gc, api and web; Caddy keeps answering.</summary>

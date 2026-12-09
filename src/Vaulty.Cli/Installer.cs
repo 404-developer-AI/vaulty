@@ -52,6 +52,9 @@ public sealed class Installer(IReadOnlyList<IInstallStep>? steps = null)
 {
     public IReadOnlyList<IInstallStep> Steps { get; } = steps ?? InstallSteps.All;
 
+    /// <summary>The steps of a profile: a Vaulty host (all-in-one) or a vault.</summary>
+    public static Installer For(InstallAnswers answers) => new(answers?.IsVault == true ? VaultSteps.All : InstallSteps.All);
+
     public async Task<int> RunAsync(InstallContext context, bool resume, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -94,7 +97,8 @@ public sealed class Installer(IReadOnlyList<IInstallStep>? steps = null)
                     return 1;
                 }
                 await SaveAsync(context, completed, cancellationToken).ConfigureAwait(false);
-                await StopVaultyAsync(shell, context.Workers, cancellationToken).ConfigureAwait(false);
+                if (context.Answers.IsVault) await shell.RunAsync("systemctl", ["stop", VaultPaths.Service], cancellationToken: cancellationToken).ConfigureAwait(false);
+                else await StopVaultyAsync(shell, context.Workers, cancellationToken).ConfigureAwait(false);
                 await context.Log.WriteLineAsync("The installation stopped; nothing of Vaulty is left running. Fix the cause above, then run: vaulty install --resume")
                     .ConfigureAwait(false);
                 return 1;
@@ -172,7 +176,7 @@ public static class InstallSteps
     /// apt-get, tried again when the package mirror cannot be reached: a DNS or mirror hiccup on a fresh host is common and
     /// passes, and is no reason to stop an installation halfway. Any other failure stops at once.
     /// </summary>
-    private static async Task AptGetAsync(InstallContext c, CancellationToken ct, string[] args)
+    internal static async Task AptGetAsync(InstallContext c, CancellationToken ct, string[] args)
     {
         const int Attempts = 4;
         for (var attempt = 1; ; attempt++)

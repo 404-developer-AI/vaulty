@@ -125,6 +125,20 @@ public sealed partial class MetadataStore
         return Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
+    /// <summary>Writes a consistent copy of the database to <paramref name="path"/> (SQLite's backup, then a rename over the old copy).</summary>
+    public void CopyTo(string path)
+    {
+        var partial = path + ".partial";
+        File.Delete(partial);
+        using (var source = Open())
+        using (var target = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = partial, Pooling = false }.ToString()))
+        {
+            target.Open();
+            source.BackupDatabase(target);
+        }
+        File.Move(partial, path, overwrite: true);
+    }
+
     private SqliteConnection Open()
     {
         var connection = new SqliteConnection(_connectionString);

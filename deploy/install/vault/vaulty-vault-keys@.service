@@ -1,0 +1,21 @@
+# The key helper of a vault: create, release, cancel or destroy the key volume of one tenant. The instance is
+# "<verb>-<tenant id>". Started by the storage service through the polkit rule 50-vaulty-vault-keys.rules, and by
+# nothing else. It runs as root outside the service, without a mount namespace of its own, so the volume it mounts is
+# the host's; it keeps its own waiting period before it destroys anything (/etc/vaulty-vault/keys.conf).
+[Unit]
+Description=Vaulty Vault key volume %i
+After=zfs-mount.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vaulty/current/bin/vaulty-vault-keys %i
+Environment=DOTNET_EnableDiagnostics=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0022
+TimeoutStartSec=120

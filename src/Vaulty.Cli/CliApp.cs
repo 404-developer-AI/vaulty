@@ -21,6 +21,12 @@ public static class CliApp
           vaulty db backup-now | verify | restore --target-time <time>
           vaulty logs [<unit>] [--since <time>]
           vaulty uninstall [--purge --confirm <hostname>]
+
+        On a vault (profile vault, installed with --answers, see vault-answers.example.yaml):
+          vaulty vault pair                                   a pairing code for Vaulty (valid 15 minutes, one use)
+          vaulty vault events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ...
+          vaulty vault snapshot                               the vault's own ZFS snapshots (run every hour by its timer)
+        status, doctor, report, update and uninstall work on a vault as on a Vaulty host.
         """;
 
     public static async Task<int> RunAsync(string[] args, IHostShell shell, TextWriter output, TextWriter error, CancellationToken ct = default, bool checkRoot = true)
@@ -54,6 +60,7 @@ public static class CliApp
                 "db" => await DatabaseAsync(rest, shell, output, ct).ConfigureAwait(false),
                 "logs" => await LogsAsync(rest, shell, output, ct).ConfigureAwait(false),
                 "uninstall" => await UninstallAsync(rest, shell, output, ct).ConfigureAwait(false),
+                "vault" => await VaultAsync(rest, shell, output, ct).ConfigureAwait(false),
                 _ => await UnknownAsync(command, error).ConfigureAwait(false),
             };
         }
@@ -109,11 +116,12 @@ public static class CliApp
         }
         // Without secrets, so a resumed run asks nothing again; the secrets of SMTP and pgBackRest are stored right away.
         shell.CreateDirectory(Paths.State, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        shell.WriteFile($"{Paths.State}/answers.json", JsonSerializer.Serialize(answers with { Smtp = null }), UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        shell.WriteFile($"{Paths.State}/answers.json", JsonSerializer.Serialize(answers with { Smtp = null, Alarms = answers.Alarms is { } a ? a with { SmtpPassword = null } : null }),
+            UnixFileMode.UserRead | UnixFileMode.UserWrite);
         var verified = Environment.GetEnvironmentVariable(Updater.SkipSignatureVariable) != "1";
         var context = new InstallContext(shell, answers, host, release, Path.GetFileName(release.TrimEnd('/')), output) { SignatureVerified = verified };
         await output.WriteLineAsync($"Installing Vaulty {context.Version} ({answers.Profile}, {answers.Environment}) on {host.Hostname}").ConfigureAwait(false);
-        var result = await new Installer().RunAsync(context, resume, ct).ConfigureAwait(false);
+        var result = await Installer.For(answers).RunAsync(context, resume, ct).ConfigureAwait(false);
         if (result == 0)
         {
             if (answers.Smtp is { } smtp) await Internal.ViaServiceAsync(shell, ["smtp", smtp.Host, smtp.Port.ToString(CultureInfo.InvariantCulture), smtp.UserName ?? "", smtp.From],
@@ -128,6 +136,12 @@ public static class CliApp
     {
         if (!AnsiConsole.Profile.Capabilities.Interactive) throw new InstallException("No terminal for the wizard; give an answers file with --answers.");
         AnsiConsole.MarkupLine("[bold]Vaulty installation[/]  Everything else is set up later in the web interface.");
+        var kind = AnsiConsole.Prompt(new SelectionPrompt<string>().Title("What is this host?").AddChoices("Vaulty (the application)", "a vault (storage server for backup data)"));
+        if (kind.StartsWith("a vault", StringComparison.Ordinal))
+        {
+            throw new InstallException("A vault is installed with an answers file: copy vault-answers.example.yaml from the release's templates, fill it in, " +
+                                       "chmod 600 it, then run: vaulty install --answers <file>");
+        }
         var fqdn = AnsiConsole.Prompt(new TextPrompt<string>("Host name (FQDN) of this Vaulty:").DefaultValue(host.Hostname)
             .Validate(v => Uri.CheckHostName(v) is UriHostNameType.Dns ? ValidationResult.Success() : ValidationResult.Error("Enter a host name such as backup.example.com.")));
         var email = AnsiConsole.Prompt(new TextPrompt<string>("E-mail address for certificates and the first administrator:")
@@ -199,6 +213,7 @@ public static class CliApp
     private static async Task<int> StatusAsync(string[] args, IHostShell shell, TextWriter output, CancellationToken ct)
     {
         var context = await Reports.InstalledAsync(shell, output, ct).ConfigureAwait(false);
+        if (context.Answers.IsVault) return await VaultStatusAsync(context, args, shell, output, ct).ConfigureAwait(false);
         var units = new JsonObject();
         foreach (var unit in Paths.Services(context.Workers).Append("postgresql@17-main.service").Append("caddy.service"))
         {
@@ -232,6 +247,14 @@ public static class CliApp
     private static async Task<int> DoctorAsync(IHostShell shell, TextWriter output, CancellationToken ct)
     {
         var context = await Reports.InstalledAsync(shell, output, ct).ConfigureAwait(false);
+        if (context.Answers.IsVault)
+        {
+            var (vaultFindings, lines) = await VaultDoctor.CheckAsync(shell, context.Answers, DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
+            foreach (var line in lines) await output.WriteLineAsync($"  {line}").ConfigureAwait(false);
+            foreach (var finding in vaultFindings) await output.WriteLineAsync($"  FINDING: {finding}").ConfigureAwait(false);
+            await output.WriteLineAsync(vaultFindings.Count == 0 ? "No findings." : $"{vaultFindings.Count} finding(s).").ConfigureAwait(false);
+            return vaultFindings.Count == 0 ? 0 : 1;
+        }
         var findings = await Doctor.CheckAsync(shell, context.Workers, ct).ConfigureAwait(false);
         foreach (var (unit, score) in await Doctor.ScoresAsync(shell, context.Workers, ct).ConfigureAwait(false))
         {
@@ -249,6 +272,11 @@ public static class CliApp
     private static async Task<int> ReportAsync(IHostShell shell, TextWriter output, CancellationToken ct)
     {
         var context = await Reports.InstalledAsync(shell, output, ct).ConfigureAwait(false);
+        if (context.Answers.IsVault)
+        {
+            await output.WriteLineAsync(await VaultSteps.RenderReportAsync(context, "(not saved)", ct).ConfigureAwait(false)).ConfigureAwait(false);
+            return 0;
+        }
         await output.WriteLineAsync(await Reports.RenderAsync(context, "(not saved)", includeSecrets: false, ct).ConfigureAwait(false)).ConfigureAwait(false);
         return 0;
     }
@@ -359,6 +387,10 @@ public static class CliApp
         {
             throw new InstallException($"--purge deletes the database, all configuration and the data disk contents. Confirm with --confirm {host.Hostname}.");
         }
+        if (shell.FileExists(Paths.Config) && (await Reports.InstalledAsync(shell, output, ct).ConfigureAwait(false)).Answers.IsVault)
+        {
+            return await UninstallVaultAsync(purge, shell, output, ct).ConfigureAwait(false);
+        }
         var workers = 64;
         foreach (var unit in Paths.Services(workers).Reverse().Append("vaulty-update-check.timer").Append("vaulty-migrate.service").Append("vaulty.target"))
         {
@@ -392,6 +424,97 @@ public static class CliApp
         foreach (var user in Paths.ServiceUsers) await shell.RunAsync("userdel", [user], cancellationToken: ct).ConfigureAwait(false);
         await shell.RunAsync("groupdel", ["vaulty"], cancellationToken: ct).ConfigureAwait(false);
         await output.WriteLineAsync("Vaulty is removed from this host, with its users, units, configuration, credentials and data. Installation reports in /root are yours to delete.")
+            .ConfigureAwait(false);
+        return 0;
+    }
+
+    private static async Task<int> VaultStatusAsync(InstallContext context, string[] args, IHostShell shell, TextWriter output, CancellationToken ct)
+    {
+        var units = new JsonObject();
+        foreach (var unit in VaultPaths.Timers.Prepend(VaultPaths.Service).Append("chrony.service"))
+        {
+            units[unit] = (await shell.RunAsync("systemctl", ["is-active", unit], cancellationToken: ct).ConfigureAwait(false)).Output.Trim();
+        }
+        var pool = (await shell.RunAsync("zpool", ["list", "-H", "-o", "name,size,alloc,free,cap,health", VaultPaths.Pool], cancellationToken: ct).ConfigureAwait(false)).Output.Trim();
+        var ledger = VaultSnapshots.ReadLedger(shell);
+        var status = new JsonObject
+        {
+            ["profile"] = "vault",
+            ["version"] = context.Version,
+            ["previous"] = shell.ReadLink(Paths.Previous) is { } p ? Path.GetFileName(p) : null,
+            ["fqdn"] = context.Answers.Fqdn,
+            ["units"] = units,
+            ["pool"] = pool,
+            ["newest_snapshot"] = ledger.Count == 0 ? null : ledger.MaxBy(e => e.CreatedAt)!.Name,
+            ["restart_needed"] = shell.FileExists("/var/run/reboot-required"),
+            ["signature_verified"] = context.SignatureVerified,
+        };
+        if (Flag(args, "--json"))
+        {
+            await output.WriteLineAsync(status.ToJsonString(new JsonSerializerOptions { WriteIndented = true })).ConfigureAwait(false);
+        }
+        else
+        {
+            await output.WriteLineAsync($"Vaulty Vault {context.Version} on {context.Answers.Fqdn}").ConfigureAwait(false);
+            foreach (var (unit, state) in units) await output.WriteLineAsync($"  {unit,-32} {state}").ConfigureAwait(false);
+            await output.WriteLineAsync($"Pool: {(pool.Length == 0 ? "not available" : pool.Replace('\t', ' '))}").ConfigureAwait(false);
+            await output.WriteLineAsync($"Newest snapshot: {status["newest_snapshot"]?.GetValue<string>() ?? "none"}").ConfigureAwait(false);
+            if (shell.FileExists("/var/run/reboot-required")) await output.WriteLineAsync("A restart of the vault is needed for security updates.").ConfigureAwait(false);
+        }
+        return units.All(u => u.Value!.GetValue<string>() == "active") ? 0 : 3;
+    }
+
+    /// <summary>
+    /// vaulty vault ...: the vault's console commands, run as the storage service's user so its database stays its own.
+    /// "snapshot" is the hourly snapshot schedule and runs as root.
+    /// </summary>
+    private static async Task<int> VaultAsync(string[] args, IHostShell shell, TextWriter output, CancellationToken ct)
+    {
+        var command = args.FirstOrDefault();
+        if (command == "snapshot")
+        {
+            await VaultSnapshots.RunAsync(shell, DateTimeOffset.UtcNow, output, ct).ConfigureAwait(false);
+            return 0;
+        }
+        if (command is not ("pair" or "events" or "releases" or "clock" or "release-wait" or "clients" or "version"))
+        {
+            throw new InstallException("Use: vaulty vault pair | events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ... | snapshot");
+        }
+        if (!shell.FileExists(VaultPaths.Config)) throw new InstallException("This host is not a vault.");
+        await output.WriteLineAsync(await VaultSteps.AsServiceAsync(shell, args, ct).ConfigureAwait(false)).ConfigureAwait(false);
+        return 0;
+    }
+
+    /// <summary>
+    /// Removes the vault's services and binaries. With --purge also its configuration, metadata database and user, and
+    /// the pool is exported: never destroyed, its disks keep the backup data until someone destroys the pool knowingly.
+    /// </summary>
+    private static async Task<int> UninstallVaultAsync(bool purge, IHostShell shell, TextWriter output, CancellationToken ct)
+    {
+        foreach (var unit in VaultPaths.Timers.Append(VaultPaths.Service))
+        {
+            await shell.RunAsync("systemctl", ["disable", "--now", unit], cancellationToken: ct).ConfigureAwait(false);
+        }
+        foreach (var unit in VaultPaths.UnitTemplates) if (shell.FileExists(Paths.Join(Paths.Units, unit))) shell.DeleteFile(Paths.Join(Paths.Units, unit));
+        await shell.SystemctlAsync("daemon-reload").ConfigureAwait(false);
+        shell.DeleteDirectory(Paths.Root);
+        if (!purge)
+        {
+            await output.WriteLineAsync("The vault's services and binaries are removed. Configuration, the metadata database and the pool stay; remove them with --purge.")
+                .ConfigureAwait(false);
+            return 0;
+        }
+        var exported = await shell.RunAsync("zpool", ["export", VaultPaths.Pool], cancellationToken: ct).ConfigureAwait(false);
+        await shell.RunAsync("rm", ["-f", VaultPaths.Polkit, "/etc/systemd/resolved.conf.d/60-vaulty.conf", "/etc/sysctl.d/60-vaulty.conf", "/etc/apt/apt.conf.d/52vaulty-unattended-upgrades", "/etc/needrestart/conf.d/50-vaulty.conf"],
+            cancellationToken: ct).ConfigureAwait(false);
+        foreach (var directory in new[] { VaultPaths.Etc, VaultPaths.State, VaultPaths.LedgerDirectory, Paths.Etc, Paths.Lib }) shell.DeleteDirectory(directory);
+        await shell.RunAsync("userdel", [VaultPaths.User], cancellationToken: ct).ConfigureAwait(false);
+        await shell.RunAsync("groupdel", [VaultPaths.User], cancellationToken: ct).ConfigureAwait(false);
+        await output.WriteLineAsync((exported.Succeeded
+                ? $"The pool {VaultPaths.Pool} is exported, not destroyed: its disks still hold the backup data. Destroy it yourself only if that is what you mean: " +
+                  $"zpool import {VaultPaths.Pool} && zpool destroy {VaultPaths.Pool}."
+                : $"The pool {VaultPaths.Pool} could not be exported ({exported.Error.Trim()}); it was not touched.") +
+            " The firewall stays as it is and SSH stays off (systemctl unmask ssh.socket to bring it back). The vault's services, configuration and user are removed.")
             .ConfigureAwait(false);
         return 0;
     }
