@@ -161,9 +161,18 @@ public static class HostProbe
         var cpus = (await shell.RunAsync("nproc", [], cancellationToken: ct).ConfigureAwait(false)).Output.Trim();
         var arch = (await shell.RunAsync("uname", ["-m"], cancellationToken: ct).ConfigureAwait(false)).Output.Trim();
         var hostname = (await shell.RunAsync("hostname", ["-f"], cancellationToken: ct).ConfigureAwait(false)).Output.Trim();
-        var tpm = (await shell.RunAsync("systemd-creds", ["has-tpm2", "--quiet"], cancellationToken: ct).ConfigureAwait(false)).Succeeded;
+        var tpm = await HasTpm2Async(shell, ct).ConfigureAwait(false);
         return new HostFacts(hostname.Length > 0 ? hostname : Environment.MachineName, int.TryParse(cpus, out var n) ? n : Environment.ProcessorCount, kb / 1024, tpm,
-            os.GetValueOrDefault("ID", ""), os.GetValueOrDefault("VERSION_ID", ""), arch);
+            os.GetValueOrDefault("ID", ""), os.GetValueOrDefault("VERSION_ID", ""), arch, TpmDevice: !tpm && shell.FileExists(TpmDevicePath));
+    }
+
+    /// <summary>The kernel's TPM 2.0 resource manager device.</summary>
+    public const string TpmDevicePath = "/dev/tpmrm0";
+
+    public static async Task<bool> HasTpm2Async(IHostShell shell, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(shell);
+        return (await shell.RunAsync("systemd-creds", ["has-tpm2", "--quiet"], cancellationToken: ct).ConfigureAwait(false)).Succeeded;
     }
 
     private static Dictionary<string, string> SimpleYamlOsRelease(string text) =>

@@ -181,17 +181,25 @@ public static class CliApp
     {
         try
         {
-            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("lsblk", "-bndr -o NAME,TYPE,SIZE,FSTYPE") { RedirectStandardOutput = true })!;
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("lsblk", "-bndr -o NAME,TYPE,SIZE,FSTYPE,PTTYPE") { RedirectStandardOutput = true })!;
             var text = process.StandardOutput.ReadToEnd();
             process.WaitForExit();
-            return text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split(' ')).Where(p => p.Length >= 3 && p[1] == "disk" && (p.Length == 3 || p[3].Length == 0))
-                .Select(p => $"/dev/{p[0]} ({DiskLayout.Gb(long.Parse(p[2], CultureInfo.InvariantCulture))})").ToList();
+            return EmptyDisks(text);
         }
         catch (System.ComponentModel.Win32Exception)
         {
             return [];
         }
     }
+
+    /// <summary>
+    /// From <c>lsblk -bndr -o NAME,TYPE,SIZE,FSTYPE,PTTYPE</c>: the disks with neither a file system nor a partition table.
+    /// The system disk has no file system of its own (its partitions do), so the partition table is what marks it as in use.
+    /// </summary>
+    internal static List<string> EmptyDisks(string lsblk) =>
+        lsblk.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.TrimEnd('\r').Split(' '))
+            .Where(p => p.Length >= 3 && p[1] == "disk" && p.Skip(3).All(f => f.Length == 0) && long.TryParse(p[2], CultureInfo.InvariantCulture, out _))
+            .Select(p => $"/dev/{p[0]} ({DiskLayout.Gb(long.Parse(p[2], CultureInfo.InvariantCulture))})").ToList();
 
     private static async Task<int> UpdateAsync(string[] args, IHostShell shell, TextWriter output, CancellationToken ct)
     {

@@ -29,6 +29,17 @@ installation logic lives in the signed CLI, not in the script.
 | Caddy | native package | 0.0.0.0:80 / 443 |
 | Temporal server + UI, Valkey | Docker Compose started by a systemd unit | 127.0.0.1 only |
 
+## Before you install: host name and TPM
+
+- **Host name.** Point the host name (an A or AAAA record) to the public address whose ports 80 and 443 reach this
+  host, and let the change propagate before you install. Caddy requests the certificate right after the installation;
+  the certificate authority checks the address it finds in public DNS, and after five failed attempts in an hour it
+  waits an hour before the next. The installer says where the name points before it starts, and after the
+  installation shows whether the certificate was obtained or why it was refused. Caddy keeps trying by itself; once DNS
+  or the port forwarding is right, `systemctl reload caddy` tries at once.
+- **TPM.** Give a virtual machine a TPM 2.0 before you install. When the TPM's software libraries are missing (a fresh
+  Ubuntu), the installer installs them; without a TPM the master key and the disks are bound to the host key only.
+
 ## Disks
 
 A new installation needs three disks, and the installer refuses to start without them:

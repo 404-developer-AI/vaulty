@@ -21,7 +21,8 @@ public sealed class InstallContext(IHostShell shell, InstallAnswers answers, Hos
 {
     public IHostShell Shell { get; } = shell;
     public InstallAnswers Answers { get; } = answers;
-    public HostFacts Host { get; } = host;
+    /// <summary>The host as probed; settable because the installation can make a present TPM usable (see <see cref="HostFacts.TpmDevice"/>).</summary>
+    public HostFacts Host { get; set; } = host;
     public string ReleaseDirectory { get; } = releaseDirectory;
     public string Version { get; } = version;
     public TextWriter Log { get; } = log;
@@ -30,6 +31,12 @@ public sealed class InstallContext(IHostShell shell, InstallAnswers answers, Hos
 
     /// <summary>The wait before trying the package mirror again after a network failure (longer each attempt).</summary>
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(20);
+
+    /// <summary>How long the health step waits for Caddy's first certificate before it reports what went wrong.</summary>
+    public TimeSpan CertificateWait { get; set; } = TimeSpan.FromSeconds(90);
+
+    /// <summary>Set by the preflight when the host name does not resolve, or only to loopback: no certificate is awaited.</summary>
+    public bool CertificateNotExpected { get; set; }
     public int Workers => Answers.Workers ?? Tuning.DefaultWorkers(Host.Vcpu);
     public bool UseDataDisk => Answers.DataDisk is not null;
     public string CredentialKey => Host.Tpm2 ? "host+tpm2" : "host";
@@ -217,13 +224,56 @@ public static class InstallSteps
         }
         var disks = await DiskLayout.CheckNewAsync(c.Shell, c.Answers, ct).ConfigureAwait(false);
         if (disks.Count > 0) throw new InstallException(string.Join(" ", disks));
-        if (!h.Tpm2) await c.Log.WriteLineAsync("  WARNING: no TPM 2.0; the master key is bound to this host's key only. This is shown in the report and in vaulty status.").ConfigureAwait(false);
+        if (h.TpmDevice) await c.Log.WriteLineAsync("  A TPM 2.0 is present; its software libraries are installed with the OS packages.").ConfigureAwait(false);
+        else if (!h.Tpm2) await c.Log.WriteLineAsync("  WARNING: no TPM 2.0; the master key is bound to this host's key only. This is shown in the report and in vaulty status.").ConfigureAwait(false);
+        await DnsCheckAsync(c, ct).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Where the host name points, before Caddy asks for a certificate. Only a warning: behind NAT the name rightly points
+    /// to another address, and DNS may still be changing. A stale record otherwise shows up only as a browser error and,
+    /// after five failed attempts, an hour's wait at the certificate authority.
+    /// </summary>
+    internal static async Task DnsCheckAsync(InstallContext c, CancellationToken ct)
+    {
+        var fqdn = c.Answers.Fqdn;
+        var resolved = Addresses((await c.Shell.RunAsync("getent", ["ahosts", fqdn], cancellationToken: ct).ConfigureAwait(false)).Output);
+        if (resolved.Count == 0)
+        {
+            c.CertificateNotExpected = true;
+            await c.Log.WriteLineAsync($"  WARNING: {fqdn} does not resolve in DNS. The certificate is requested once it points to the public address whose ports 80 " +
+                                       "and 443 reach this host; until then the web interface gives a TLS error.").ConfigureAwait(false);
+            return;
+        }
+        if (resolved.All(a => System.Net.IPAddress.IsLoopback(System.Net.IPAddress.Parse(a))))
+        {
+            // Only reachable on the host itself (a test installation): there is no public certificate to wait for.
+            c.CertificateNotExpected = true;
+            await c.Log.WriteLineAsync($"  {fqdn} resolves only to this host's loopback address; no public certificate is requested.").ConfigureAwait(false);
+            return;
+        }
+        var own = (await c.Shell.RunAsync("hostname", ["-I"], cancellationToken: ct).ConfigureAwait(false)).Output
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var list = string.Join(", ", resolved);
+        if (resolved.Any(own.Contains))
+        {
+            await c.Log.WriteLineAsync($"  {fqdn} resolves to {list}, an address of this host.").ConfigureAwait(false);
+            return;
+        }
+        await c.Log.WriteLineAsync($"  NOTE: {fqdn} resolves to {list}, which is not an address of this host. That is right only when it is the public address " +
+                                   "that forwards ports 80 and 443 to this host. If it is an old record, correct it now: the certificate authority checks that " +
+                                   "address, and repeated failures make it wait an hour before the next attempt.").ConfigureAwait(false);
+    }
+
+    internal static List<string> Addresses(string getentOutput) =>
+        getentOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault())
+            .Where(a => a is not null && System.Net.IPAddress.TryParse(a, out _)).Select(a => a!).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
     internal static async Task OsAsync(InstallContext c, CancellationToken ct)
     {
         await AptUpdate(c, ct).ConfigureAwait(false);
         await Apt(c, ct, "unattended-upgrades", "ufw", "fail2ban", "needrestart", "cryptsetup", "ca-certificates", "curl", "gnupg", "postgresql-common", "tar").ConfigureAwait(false);
+        await TpmLibrariesAsync(c, ct).ConfigureAwait(false);
         c.Shell.WriteFile("/etc/apt/apt.conf.d/52vaulty-unattended-upgrades",
             "Unattended-Upgrade::Allowed-Origins { \"${distro_id}:${distro_codename}-security\"; };\nUnattended-Upgrade::Automatic-Reboot \"true\";\nUnattended-Upgrade::Automatic-Reboot-Time \"04:00\";\n", RwR);
         c.Shell.WriteFile("/etc/needrestart/conf.d/50-vaulty.conf", "$nrconf{restart} = 'a';\n", RwR);
@@ -237,6 +287,27 @@ public static class InstallSteps
         }
         await c.Shell.SystemctlAsync("enable", "--now", "fail2ban", "unattended-upgrades").ConfigureAwait(false);
         if (c.Answers.TimeZone is { } zone) await c.Shell.RunCheckedAsync("timedatectl", ["set-timezone", zone], cancellationToken: ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// systemd loads the TPM software libraries only when it needs them, and a fresh Ubuntu does not have them: a present
+    /// TPM then looks absent, and the master key and the disks would be bound to the host key alone. The TPM tools package
+    /// brings every library; after it the TPM is probed again.
+    /// </summary>
+    internal static async Task TpmLibrariesAsync(InstallContext c, CancellationToken ct)
+    {
+        if (!c.Host.TpmDevice) return;
+        await Apt(c, ct, "tpm2-tools").ConfigureAwait(false);
+        if (await HostProbe.HasTpm2Async(c.Shell, ct).ConfigureAwait(false))
+        {
+            c.Host = c.Host with { Tpm2 = true, TpmDevice = false };
+            await c.Log.WriteLineAsync("  TPM 2.0 is usable; the master key and the disks are bound to it.").ConfigureAwait(false);
+        }
+        else
+        {
+            await c.Log.WriteLineAsync("  WARNING: a TPM device is present but systemd cannot use it; the master key is bound to this host's key only. " +
+                                       "Check the TPM in the firmware or the virtual machine settings.").ConfigureAwait(false);
+        }
     }
 
     internal static async Task UsersAsync(InstallContext c, CancellationToken ct)
@@ -646,6 +717,59 @@ public static class InstallSteps
     {
         var failures = await Health.CheckAsync(c.Shell, c.Workers, TimeSpan.FromMinutes(2), ct).ConfigureAwait(false);
         if (failures.Count > 0) throw new InstallException("Health check failed: " + string.Join("; ", failures));
+        await CertificateCheckAsync(c, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Waits for Caddy's first certificate and, when the certificate authority refuses, says why (the address it tried,
+    /// a timeout, a rate limit) instead of leaving it to a TLS error in the browser. Never fails the installation:
+    /// Caddy keeps trying by itself once DNS or port forwarding is put right.
+    /// </summary>
+    internal static async Task CertificateCheckAsync(InstallContext c, CancellationToken ct)
+    {
+        if (c.CertificateNotExpected) return;
+        var since = DateTimeOffset.UtcNow.AddMinutes(-10).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " UTC";
+        var until = DateTimeOffset.UtcNow + c.CertificateWait;
+        while (true)
+        {
+            var log = (await c.Shell.RunAsync("journalctl", ["-u", "caddy", "--since", since, "--no-pager", "-o", "cat"], cancellationToken: ct).ConfigureAwait(false)).Output;
+            var (obtained, problem) = CertificateOutcome(log);
+            if (obtained)
+            {
+                await c.Log.WriteLineAsync($"  Certificate for {c.Answers.Fqdn} obtained.").ConfigureAwait(false);
+                return;
+            }
+            if (problem is not null || DateTimeOffset.UtcNow > until)
+            {
+                await c.Log.WriteLineAsync($"  WARNING: no certificate for {c.Answers.Fqdn} yet{(problem is null ? "" : $": {problem}")}. Check that the host name points " +
+                                           "to the public address whose ports 80 and 443 reach this host; Caddy tries again by itself (journalctl -u caddy -f).")
+                    .ConfigureAwait(false);
+                return;
+            }
+            await Task.Delay(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Reads Caddy's log: a certificate obtained, or the certificate authority's reason for refusing it.</summary>
+    internal static (bool Obtained, string? Problem) CertificateOutcome(string caddyLog)
+    {
+        string? problem = null;
+        foreach (var line in caddyLog.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.Contains("certificate obtained successfully", StringComparison.Ordinal)) return (true, null);
+            // One attempt tries every challenge type before it gives up; a single failed challenge is not yet a refusal.
+            if (!line.Contains("could not get certificate from issuer", StringComparison.Ordinal)) continue;
+            try
+            {
+                problem = JsonNode.Parse(line)?["error"]?.GetValue<string>() ?? problem;
+            }
+            catch (Exception e) when (e is JsonException or InvalidOperationException)
+            {
+                problem = line.Trim();
+            }
+            problem ??= "the certificate authority refused the request";
+        }
+        return (false, problem is null ? null : Redaction.Apply(problem.Length > 300 ? problem[..300] : problem));
     }
 
     internal static async Task ReportAsync(InstallContext c, CancellationToken ct)

@@ -210,6 +210,15 @@ All notable changes to this project are documented in this file. The format foll
 - The vault's storage service now tells systemd it is ready under its hardened unit; before, the stock detection could
   not see that systemd started it and the start ran into the timeout. When the service does not start, the installer
   now shows the last lines of its log.
+- On a fresh Ubuntu with a TPM 2.0, the installer saw no TPM: systemd needs TPM libraries that are not installed by
+  default. When a TPM device is present, the installer now installs them and probes again, so the master key and the
+  disks are bound to the TPM.
+- The installation wizard no longer lists the system disk among the empty disks; a disk with a partition table is not
+  offered.
+- The installer now says where the host name points before it starts (an address of this host, another address that
+  must forward ports 80 and 443, or nothing yet), and after the installation waits for the first certificate and shows
+  the certificate authority's reason when it is refused. Before, a stale DNS record showed up only as a TLS error in
+  the browser.
 - The vault's webhook alarms are sent with a known length instead of in chunks, so simple receivers read the body
   (before, they could receive an empty alarm).
 - Test dependencies `System.Formats.Cbor` and `Microsoft.Extensions.Validation` are raised above versions with a known

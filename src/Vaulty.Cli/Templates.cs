@@ -28,7 +28,11 @@ public static partial class Templates
     private static partial Regex Placeholder();
 }
 
-public sealed record HostFacts(string Hostname, int Vcpu, long RamMb, bool Tpm2, string OsId, string OsVersion, string Architecture);
+/// <param name="TpmDevice">
+/// A TPM device is present while systemd cannot use it yet: on a fresh host the TPM software libraries that systemd
+/// loads on demand are missing. The installation adds them and probes again.
+/// </param>
+public sealed record HostFacts(string Hostname, int Vcpu, long RamMb, bool Tpm2, string OsId, string OsVersion, string Architecture, bool TpmDevice = false);
 
 /// <summary>Sizes derived from the host: PostgreSQL tuning and memory limits per unit, so workers never crowd out the database or the UI.</summary>
 public static class Tuning
