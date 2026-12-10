@@ -337,7 +337,17 @@ public static class VaultSteps
         // The first snapshot, so the storage service has a schedule to check from its first minute.
         await VaultSnapshots.RunAsync(c.Shell, DateTimeOffset.UtcNow, c.Log, ct).ConfigureAwait(false);
         await c.Shell.SystemctlAsync("enable", VaultPaths.Service).ConfigureAwait(false);
-        await c.Shell.SystemctlAsync("restart", VaultPaths.Service).ConfigureAwait(false);
+        try
+        {
+            await c.Shell.SystemctlAsync("restart", VaultPaths.Service).ConfigureAwait(false);
+        }
+        catch (InstallException ex)
+        {
+            // What the service itself said is the only way to tell why it did not start: show it with the failure.
+            var journal = await c.Shell.RunAsync("journalctl", ["-u", VaultPaths.Service, "-n", "40", "--no-pager", "-o", "cat"], cancellationToken: ct)
+                .ConfigureAwait(false);
+            throw new InstallException($"{ex.Message}\nLast lines of the storage service's log:\n{Redaction.Apply(journal.Output.Trim())}");
+        }
         await c.Shell.SystemctlAsync(["enable", "--now", .. VaultPaths.Timers]).ConfigureAwait(false);
     }
 

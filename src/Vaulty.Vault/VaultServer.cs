@@ -36,6 +36,13 @@ public static class VaultServer
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Host.UseSystemd();
+        // The stock detection reads /proc/1/comm, which ProtectProc=invisible hides in the hardened unit: without this the
+        // service never sends READY=1 and systemd stops it at the start timeout. Started by systemd, NOTIFY_SOCKET is set.
+        if (!Microsoft.Extensions.Hosting.Systemd.SystemdHelpers.IsSystemdService() && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NOTIFY_SOCKET")))
+        {
+            builder.Services.AddSingleton<Microsoft.Extensions.Hosting.Systemd.ISystemdNotifier, Microsoft.Extensions.Hosting.Systemd.SystemdNotifier>();
+            builder.Services.AddSingleton<IHostLifetime, Microsoft.Extensions.Hosting.Systemd.SystemdLifetime>();
+        }
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(sp => new TrustedClock(wall ?? TimeProvider.System, monotonic ?? new StopwatchMonotonicClock(),
             sp.GetRequiredService<MetadataStore>()));

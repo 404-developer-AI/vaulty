@@ -69,6 +69,15 @@ jobs:
           echo "${SYFT_SHA256}  $RUNNER_TEMP/syft.tgz" | sha256sum -c -
           sudo tar -xzf "$RUNNER_TEMP/syft.tgz" -C /usr/local/bin syft
 
+      - name: Vault seal helper with CAP_LINUX_IMMUTABLE (for the immutable flag tests)
+        run: |
+          dotnet publish src/Vaulty.Vault.Seal -c Release -r linux-x64 --self-contained -p:PublishSingleFile=true \
+            -o "$RUNNER_TEMP/seal"
+          sudo chown root:root "$RUNNER_TEMP/seal/vaulty-vault-seal"
+          sudo setcap cap_linux_immutable+ep "$RUNNER_TEMP/seal/vaulty-vault-seal"
+          getcap "$RUNNER_TEMP/seal/vaulty-vault-seal"
+          echo "VAULTY_TEST_SEAL_HELPER=$RUNNER_TEMP/seal/vaulty-vault-seal" >> "$GITHUB_ENV"
+
       - name: Test
         env:
           VAULTY_TEST_PG: ""

@@ -207,6 +207,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- The vault's storage service now tells systemd it is ready under its hardened unit; before, the stock detection could
+  not see that systemd started it and the start ran into the timeout. When the service does not start, the installer
+  now shows the last lines of its log.
+- Disk use on a vault is measured on the file system that holds the data root, also when that directory is not a mount
+  point itself (on Linux the measurement failed).
 - The installer no longer formats a disk that holds data: a disk it did not format itself (recognized by its label) is
   refused instead of being overwritten.
 - Garbage collection of a tenant that never had a snapshot no longer tries to create a data key, which its role may

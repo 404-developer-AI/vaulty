@@ -93,7 +93,11 @@ alarms:
   webhook: http://127.0.0.1:9099/alarms
 EOF
 sudo install -m 0600 -o root -g root "$answers" /root/vault-answers.yaml
-sudo -E bash "$ROOT/deploy/install/get-vaulty.sh" --version 0.0.0-ci.1 --answers /root/vault-answers.yaml | tee "$REL/install.log"
+sudo -E bash "$ROOT/deploy/install/get-vaulty.sh" --version 0.0.0-ci.1 --answers /root/vault-answers.yaml | tee "$REL/install.log" || {
+  sudo systemctl status vaulty-vault --no-pager || true
+  sudo journalctl -u vaulty-vault -n 150 --no-pager || true
+  fail "the vault installation failed"
+}
 sudo test ! -e /root/vault-answers.yaml || fail "the answers file was not removed"
 grep -q "Pairing code:" "$REL/install.log" || fail "the installation did not show a pairing code on the console"
 report=$(sudo sh -c 'ls /root/vaulty-vault-install-report-*.txt' | head -1)
