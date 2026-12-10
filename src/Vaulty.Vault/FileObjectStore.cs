@@ -121,15 +121,8 @@ public sealed class FileObjectStore
             }
             var directory = Path.GetDirectoryName(path)!;
             Directory.CreateDirectory(directory);
-            try
-            {
-                // Without overwrite: when two writes race, exactly one wins and the other is told the key exists.
-                File.Move(temp, path, overwrite: false);
-            }
-            catch (IOException) when (File.Exists(path))
-            {
-                return new PutResult(PutRefusal.AlreadyExists, null);
-            }
+            // Without overwrite, decided atomically: when two writes race, exactly one wins and the other is told the key exists.
+            if (!Durability.MoveNoReplace(temp, path)) return new PutResult(PutRefusal.AlreadyExists, null);
             await Reached(PutStage.Renamed).ConfigureAwait(false);
             Durability.FlushDirectory(directory);
             await Reached(PutStage.DirectoryFlushed).ConfigureAwait(false);

@@ -214,6 +214,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- The vault could let a second write of one key replace the first when both arrived at the same moment: on Linux, .NET
+  moves a file "without overwrite" by checking first and renaming after. The final move of an object is now one
+  atomic step in the kernel (renameat2 with RENAME_NOREPLACE, or link where a file system lacks it), so exactly one
+  write wins and every other one is told the key exists.
 - The vault's storage service now tells systemd it is ready under its hardened unit; before, the stock detection could
   not see that systemd started it and the start ran into the timeout. When the service does not start, the installer
   now shows the last lines of its log.
