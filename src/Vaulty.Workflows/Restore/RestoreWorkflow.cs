@@ -76,7 +76,9 @@ public sealed class RestoreWorkflow
         }
         catch (Exception ex) when (ex is not ContinueAsNewException && !TemporalException.IsCanceledException(ex))
         {
-            await Workflow.ExecuteActivityAsync((RestoreActivities a) => a.FinishAsync(input, false, ex.Message), ActivityPolicies.Database());
+            // An activity failure says only "activity task failed"; the cause is what the report should show.
+            var cause = ex is ActivityFailureException { InnerException: { } inner } ? inner.Message : ex.Message;
+            await Workflow.ExecuteActivityAsync((RestoreActivities a) => a.FinishAsync(input, false, cause), ActivityPolicies.Database());
             throw;
         }
     }
@@ -178,6 +180,19 @@ public sealed class RestoreActivities(NpgsqlDataSource dataSource, GraphServices
     /// <summary>Writes the zip of every planned item straight to the export bucket, then records the results and the export.</summary>
     [Activity("RestoreExport")]
     public async Task ExportAsync(RestoreInput input)
+    {
+        try
+        {
+            await WriteExportAsync(input);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            // A place the worker may not write does not fix itself by retrying: fail now, with the reason in the report.
+            throw new ApplicationFailureException($"The export could not be written on this host: {ex.Message}", ErrorTypes.NonRetryable, nonRetryable: true);
+        }
+    }
+
+    private async Task WriteExportAsync(RestoreInput input)
     {
         ArgumentNullException.ThrowIfNull(input);
         var context = ActivityExecutionContext.Current;

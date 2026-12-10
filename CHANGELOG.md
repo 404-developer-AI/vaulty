@@ -225,6 +225,14 @@ All notable changes to this project are documented in this file. The format foll
   next `vaulty status`, `vaulty doctor` or `vaulty update`; uninstalling removes it, and a file of the administrator's
   own at that path is left alone.
 - The storage settings named the pairing command on a vault's console wrongly; it is `vaulty vault pair`.
+- Exports with a vault as storage never finished: the worker's sandbox refuses a directory with the set-group-id bit,
+  which the export directory asked for, and the services' umask would have kept the web app from the zip. The export
+  directories now get group access explicitly, without that bit. A place the worker may not write now fails the export
+  at once with the reason in its report, instead of retrying for hours as "running", and a failed restore or export
+  shows the cause instead of "activity task failed".
+- A tenant whose first backups started at the same moment in several workers got a data key per worker; a worker that
+  knew only the older keys failed a commit until its cache refreshed. The first data key is now decided under the
+  tenant's lock, so there is one. Data written with the extra keys stays readable: every key is kept.
 - The installation wizard no longer lists the system disk among the empty disks; a disk with a partition table is not
   offered.
 - The installer now says where the host name points before it starts (an address of this host, another address that

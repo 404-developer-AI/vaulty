@@ -214,7 +214,7 @@ public sealed class TenantKeyProvider(NpgsqlDataSource dataSource, IMasterKeySou
                     if (destroyed) throw new InvalidOperationException("The keys of this tenant were destroyed; its backup data can no longer be read.");
                     if (!exists)
                     {
-                        await service.CreateAsync(session, tenantId, clock.GetUtcNow() + KeyFileLock, cancellationToken).ConfigureAwait(false);
+                        await service.EnsureAsync(session, tenantId, clock.GetUtcNow() + KeyFileLock, cancellationToken).ConfigureAwait(false);
                         await session.CommitAsync(cancellationToken).ConfigureAwait(false);
                     }
                 }

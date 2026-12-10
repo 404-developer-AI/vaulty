@@ -21,12 +21,23 @@ public sealed class LocalExportStore : IObjectStore, IObjectUploads
     {
         _root = Path.GetFullPath(root);
         _clock = clock ?? TimeProvider.System;
-        if (!Directory.Exists(_root))
+        EnsureDirectory(_root);
+    }
+
+    /// <summary>
+    /// Group read, write and search on every directory the store makes: the worker writes, the web app (same group) reads
+    /// and removes. Set explicitly after creating, because the services run with umask 0077; no set-group-id bit, which
+    /// the services' sandbox refuses (RestrictSUIDSGID) and which is not needed, since both run with the group vaulty.
+    /// </summary>
+    internal static void EnsureDirectory(string path)
+    {
+        if (Directory.Exists(path)) return;
+        if (Path.GetDirectoryName(path) is { } parent && parent != path) EnsureDirectory(parent);
+        Directory.CreateDirectory(path);
+        if (!OperatingSystem.IsWindows())
         {
-            // Group-writable with the set-group-id bit: the worker writes, the web app (same group) reads and removes.
-            if (OperatingSystem.IsWindows()) Directory.CreateDirectory(_root);
-            else Directory.CreateDirectory(_root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-                                                  | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute | UnixFileMode.SetGroup);
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                                       | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute);
         }
     }
 
@@ -92,7 +103,7 @@ public sealed class LocalExportStore : IObjectStore, IObjectUploads
         RemoveExpired();
         var path = PathOf(key);
         if (options is { FailIfExists: true } && File.Exists(path)) throw new ObjectAlreadyExistsException(key);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        EnsureDirectory(Path.GetDirectoryName(path)!);
         return Task.FromResult<IObjectUpload>(new Upload(this, key, path));
     }
 

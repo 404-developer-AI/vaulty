@@ -25,16 +25,39 @@ public sealed record DataKeyFile(
 /// </summary>
 public sealed class TenantKeyService(IKeyWrapper wrapper, IObjectStore store, TimeProvider clock)
 {
+    /// <summary>
+    /// The tenant's first data key: created when it has none, otherwise its current version is returned. Decided under the
+    /// tenant's lock, so first backups that start at the same moment in several workers end up with one key, not one each.
+    /// </summary>
+    public async Task<int> EnsureAsync(OrganizationSession session, Guid tenantId, DateTimeOffset lockUntil, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        var current = await LockAsync(session, tenantId, cancellationToken).ConfigureAwait(false);
+        return current > 0 ? current : await CreateLockedAsync(session, tenantId, current + 1, lockUntil, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>A new data key version for the tenant (key rotation); the first one when it has none.</summary>
     public async Task<int> CreateAsync(OrganizationSession session, Guid tenantId, DateTimeOffset lockUntil,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(session);
+        var current = await LockAsync(session, tenantId, cancellationToken).ConfigureAwait(false);
+        return await CreateLockedAsync(session, tenantId, current + 1, lockUntil, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Takes the tenant's key lock for the transaction and returns its newest version (0 when it has none).</summary>
+    private static async Task<int> LockAsync(OrganizationSession session, Guid tenantId, CancellationToken cancellationToken)
+    {
         await session.Connection.ExecuteAsync(new CommandDefinition(
             "SELECT pg_advisory_xact_lock(hashtextextended('vaulty.tenant-key:' || @tenantId::text, 0))",
             new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
-        var version = 1 + await session.Connection.ExecuteScalarAsync<int>(new CommandDefinition(
+        return await session.Connection.ExecuteScalarAsync<int>(new CommandDefinition(
             "SELECT coalesce(max(version), 0) FROM vaulty.tenant_keys WHERE tenant_id = @tenantId",
             new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+    }
+
+    private async Task<int> CreateLockedAsync(OrganizationSession session, Guid tenantId, int version, DateTimeOffset lockUntil, CancellationToken cancellationToken)
+    {
         var dek = RandomNumberGenerator.GetBytes(KeyHierarchy.KeySize);
         byte[] wrapped;
         try

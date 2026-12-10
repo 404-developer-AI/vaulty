@@ -64,6 +64,27 @@ public sealed class TenantKeyTests(PostgresDatabase db) : IClassFixture<Postgres
     }
 
     [PostgresFact]
+    public async Task First_backups_that_start_together_in_several_workers_give_a_tenant_one_data_key()
+    {
+        var (org, tenant) = await SeedTenant();
+        var masterKey = RandomNumberGenerator.GetBytes(32);
+        var store = new InMemoryObjectStore();
+        await using var dataSource = VaultyDataSource.Create(db.Api);
+        // Each worker process has its own provider and none of them has seen a key of this tenant yet.
+        var versions = await Task.WhenAll(Enumerable.Range(0, 6).Select(async _ =>
+        {
+            using var wrapper = new SoftwareKeyWrapper(masterKey);
+            await using var session = await OrganizationSession.BeginAsync(dataSource, org);
+            var version = await new TenantKeyService(wrapper, store, TimeProvider.System).EnsureAsync(session, tenant, DateTimeOffset.UtcNow.AddYears(1));
+            await session.CommitAsync();
+            return version;
+        }));
+        Assert.All(versions, v => Assert.Equal(1, v));
+        await using var check = await OrganizationSession.BeginAsync(dataSource, org);
+        Assert.Equal(1, await check.Connection.ExecuteScalarAsync<int>("SELECT count(*) FROM vaulty.tenant_keys WHERE tenant_id = @tenant", new { tenant }, check.Transaction));
+    }
+
+    [PostgresFact]
     public async Task The_daily_audit_anchor_is_written_once_and_locked()
     {
         var (org, _) = await SeedTenant();
