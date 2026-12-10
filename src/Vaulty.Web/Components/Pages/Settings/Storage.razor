@@ -6,6 +6,7 @@
 @inject StorageSetupAssistant Assistant
 @inject VaultSetup Vaults
 @inject VaultPlacement Placement
+@inject VaultMoves Moves
 @inject ISecretStore Secrets
 @inject NavigationManager Navigation
 @inject TimeProvider Clock
@@ -208,7 +209,7 @@
                             <td>@p.TenantName</td>
                             <td>@(paired.FindVault(p.VaultId)?.ServerName ?? "Not paired")</td>
                             <td>@p.PlacedAt.ToString("d MMM yyyy", System.Globalization.CultureInfo.InvariantCulture)</td>
-                            <td>@(p.Reason == "new-tenant" ? "Most free space" : "Taken from the vault")</td>
+                            <td>@(p.Reason switch { "new-tenant" => "Most free space", "moved" => "Moved", _ => "Taken from the vault" })</td>
                         </tr>
                     }
                 </tbody>
@@ -248,6 +249,132 @@
             }
         }
     </Section>
+    @if (paired.AllVaults.Count > 1)
+    {
+    <Section Title="Moves">
+        <p class="vy-muted">
+            Move a tenant, or one protected object of it, to another vault: for room, or because a tenant outgrew its vault. Backups and restores keep
+            working while it moves. The receiving vault copies and checks everything itself and signs a receipt; only with that receipt does the first
+            vault let go of its copy, and garbage collection then removes it. End dates, legal holds and running waiting periods move along.
+        </p>
+        <h3 class="mt-2 mb-2">Vaults that trust each other</h3>
+        <p class="vy-muted">
+            Two vaults only move data between them after an operator confirmed the other vault's fingerprint on each console
+            (<code>vaulty-vault peers confirm &lt;fingerprint&gt;</code>; <code>vaulty-vault identity</code> shows a vault's own fingerprint).
+            Vaulty can only propose them to each other.
+        </p>
+        @if (_peering is null)
+        {
+            <MudButton Variant="Variant.Outlined" Disabled="_busy" OnClick="LoadMovesAsync">Show</MudButton>
+        }
+        else
+        {
+            <MudSimpleTable Dense="true" Elevation="0">
+                <thead><tr><th>Vaults</th><th>Fingerprints</th><th>Status</th></tr></thead>
+                <tbody>
+                    @foreach (var p in _peering)
+                    {
+                        <tr>
+                            <td>@p.A.ServerName ↔ @p.B.ServerName</td>
+                            <td><code>@(p.AFingerprint ?? "?")</code><br /><code>@(p.BFingerprint ?? "?")</code></td>
+                            <td>
+                                @if (p.Error is not null)
+                                {
+                                    <span class="vy-status failed">Cannot be asked</span> <span class="vy-muted">@p.Error</span>
+                                }
+                                else if (p.Ready)
+                                {
+                                    <span class="vy-status succeeded">Confirmed on both consoles</span>
+                                }
+                                else
+                                {
+                                    <span class="vy-status partial">@PeerLabel(p.AToB, p.A.ServerName, p.B.ServerName); @PeerLabel(p.BToA, p.B.ServerName, p.A.ServerName)</span>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </MudSimpleTable>
+            @if (_peering.Any(p => p.Error is null && (p.AToB == "unknown" || p.BToA == "unknown")))
+            {
+                <MudButton Class="mt-2" Variant="Variant.Outlined" Disabled="_busy" OnClick="ProposePeersAsync">Propose the vaults to each other</MudButton>
+            }
+
+            <h3 class="mt-4 mb-2">Start a move</h3>
+            <div class="vy-field" style="max-width: 420px">
+                <label for="move-tenant">Tenant</label>
+                <select id="move-tenant" value="@_moveTenant" @onchange="SelectMoveTenantAsync">
+                    <option value="">Choose a tenant</option>
+                    @foreach (var p in _placements)
+                    {
+                        <option value="@p.TenantId">@p.TenantName (on @(paired.FindVault(p.VaultId)?.ServerName ?? "?"))</option>
+                    }
+                </select>
+            </div>
+            @if (_moveTenant is { } chosen)
+            {
+                <div class="vy-field" style="max-width: 420px">
+                    <label for="move-what">What moves</label>
+                    <select id="move-what" @bind="_moveObject">
+                        <option value="">The whole tenant</option>
+                        @foreach (var o in _moveObjects)
+                        {
+                            <option value="@o.Id" disabled="@(o.Vault is not null)">@o.Name (@o.Kind@(o.Vault is { } on ? $", on {paired.FindVault(on)?.ServerName}" : ""))</option>
+                        }
+                    </select>
+                </div>
+                <div class="vy-field" style="max-width: 420px">
+                    <label for="move-to">To vault</label>
+                    <select id="move-to" @bind="_moveTo">
+                        <option value="">Choose a vault</option>
+                        @foreach (var v in paired.AllVaults.Where(v => v.Id != _placements.FirstOrDefault(p => p.TenantId == chosen)?.VaultId))
+                        {
+                            <option value="@v.Id">@v.Label</option>
+                        }
+                    </select>
+                </div>
+                <MudButton Variant="Variant.Filled" Color="Color.Primary" Disabled="@(_busy || _moveTo is null)" OnClick="StartMoveAsync">Start the move</MudButton>
+            }
+
+            <h3 class="mt-4 mb-2">Moves</h3>
+            @if (_moves.Count == 0)
+            {
+                <p class="vy-muted">No moves yet.</p>
+            }
+            else
+            {
+                <MudSimpleTable Dense="true" Elevation="0">
+                    <thead><tr><th>Tenant</th><th>What</th><th>From → to</th><th>Started</th><th>Copied</th><th>Status</th><th></th></tr></thead>
+                    <tbody>
+                        @foreach (var m in _moves)
+                        {
+                            <tr>
+                                <td>@m.TenantName</td>
+                                <td>@(m.ObjectName ?? "Whole tenant")</td>
+                                <td>@(paired.FindVault(m.FromVault)?.ServerName ?? "?") → @(paired.FindVault(m.ToVault)?.ServerName ?? "?")</td>
+                                <td>@m.StartedAt.ToString("d MMM yyyy HH:mm", System.Globalization.CultureInfo.InvariantCulture)</td>
+                                <td>@m.Objects objects, @Size(m.Bytes)</td>
+                                <td>
+                                    <span class="vy-status @MoveTone(m.Status)">@MoveLabel(m.Status)</span>
+                                    @if (m.Error is not null)
+                                    {
+                                        <div class="vy-muted">@m.Error</div>
+                                    }
+                                </td>
+                                <td>
+                                    @if (m.Active)
+                                    {
+                                        <MudButton Size="MudBlazor.Size.Small" Variant="Variant.Text" Disabled="_busy" OnClick="() => CancelMoveAsync(m.Id)">Cancel</MudButton>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </MudSimpleTable>
+            }
+        }
+    </Section>
+    }
     <Section Title="Recovery file">
         <p class="vy-muted">
             The recovery tool reads backup data straight from the vaults when this host is gone. It needs this file (one read-only certificate per vault:
@@ -446,6 +573,120 @@ else if (_settings is { } current)
     private IReadOnlyList<VaultCapacity> _capacities = [];
     private IReadOnlyList<TenantPlacement> _placements = [];
     private PlacementCheck? _check;
+
+    private IReadOnlyList<VaultPeering>? _peering;
+    private IReadOnlyList<VaultMoveRow> _moves = [];
+    private Guid? _moveTenant;
+    private IReadOnlyList<(Guid Id, string Name, string Kind, Guid? Vault)> _moveObjects = [];
+    private Guid? _moveObject;
+    private Guid? _moveTo;
+
+    private static string PeerLabel(string? state, string on, string other) => state switch
+    {
+        "confirmed" => $"{on} trusts {other}",
+        "proposed" => $"confirm {other} on the console of {on}",
+        _ => $"{on} does not know {other} yet",
+    };
+
+    private static string MoveLabel(string status) => status switch
+    {
+        "moving" => "Moving",
+        "moved" => "Moved, cleaning up the first vault",
+        "cleaned" => "Moved",
+        "cancelled" => "Cancelled, nothing moved",
+        _ => "Stopped, nothing moved",
+    };
+
+    private static string MoveTone(string status) => status switch
+    {
+        "moving" or "moved" => "running",
+        "cleaned" => "succeeded",
+        "cancelled" => "neutral",
+        _ => "failed",
+    };
+
+    private async Task LoadMovesAsync()
+    {
+        _busy = true;
+        try
+        {
+            _peering = await Moves.PeeringAsync();
+            _moves = await Moves.ListAsync(_organizationId);
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task ProposePeersAsync()
+    {
+        if (!await ConfirmedAsync()) return;
+        _busy = true;
+        try
+        {
+            var proposed = await Moves.ProposePeersAsync(_organizationId, _actor);
+            Snackbar.Add($"{proposed} proposal(s) sent. Confirm the fingerprints on each vault's console.", Severity.Info);
+            _peering = await Moves.PeeringAsync();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectStoreException or HttpRequestException)
+        {
+            Snackbar.Add(ex.Message, Severity.Error);
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task SelectMoveTenantAsync(ChangeEventArgs e)
+    {
+        _moveTenant = Guid.TryParse(e.Value?.ToString(), out var t) ? t : null;
+        _moveObject = null;
+        _moveTo = null;
+        _moveObjects = _moveTenant is { } tenant ? await Moves.ObjectsAsync(_organizationId, tenant) : [];
+    }
+
+    private async Task StartMoveAsync()
+    {
+        if (_moveTenant is not { } tenant || _moveTo is not { } to || !await ConfirmedAsync()) return;
+        _busy = true;
+        try
+        {
+            await Moves.StartAsync(_organizationId, tenant, _moveObject, to, _actor);
+            Snackbar.Add("The move started. The vaults copy and check between themselves; this page shows how far they are.", Severity.Success);
+            _moves = await Moves.ListAsync(_organizationId);
+            _moveTenant = null;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectStoreException or HttpRequestException)
+        {
+            Snackbar.Add(ex.Message, Severity.Error);
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task CancelMoveAsync(string id)
+    {
+        if (!await ConfirmedAsync()) return;
+        _busy = true;
+        try
+        {
+            await Moves.CancelAsync(_organizationId, id, _actor);
+            Snackbar.Add("The move is cancelled on the first vault; nothing moved.", Severity.Info);
+            _moves = await Moves.ListAsync(_organizationId);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectStoreException or HttpRequestException)
+        {
+            Snackbar.Add(ex.Message, Severity.Error);
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
 
     private static string Pct(double fraction) => (fraction * 100).ToString("0", System.Globalization.CultureInfo.InvariantCulture) + " %";
 

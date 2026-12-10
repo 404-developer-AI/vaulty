@@ -30,7 +30,11 @@ public sealed class ClientAuthentication(RequestDelegate next, MetadataStore met
             return;
         }
         var thumbprint = CertificateThumbprint.Of(certificate);
-        var client = metadata.FindClient(thumbprint);
+        // Vaulty's certificates are clients; another vault is one only when it was confirmed as a peer on this vault's console.
+        var client = metadata.FindClient(thumbprint)
+                     ?? (metadata.ConfirmedPeer(thumbprint) is { } peer
+                         ? new VaultClient(thumbprint, VaultRole.Peer, $"vault {peer.Name}", peer.ConfirmedAt ?? peer.ProposedAt, null)
+                         : null);
         var now = clock.GetUtcNow();
         string? refusal = client switch
         {

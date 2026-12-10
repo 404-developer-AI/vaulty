@@ -10,10 +10,21 @@ public enum VaultTenantState
 
     /// <summary>The tenant left this vault (its data was released and its keys shredded); it is never admitted again.</summary>
     Left,
+
+    /// <summary>A move of the tenant to this vault is under way: the vault takes in its data, and serves nobody for it until the move completes.</summary>
+    Receiving,
+
+    /// <summary>
+    /// The tenant moved to another vault, with that vault's signed receipt: this vault serves it no more, and its copy here
+    /// may be removed by garbage collection. A later move can bring it back.
+    /// </summary>
+    Moved,
 }
 
 /// <summary>A tenant the vault knows.</summary>
-public sealed record VaultTenant(Guid Tenant, VaultTenantState State, DateTimeOffset AdmittedAt, string AdmittedBy, DateTimeOffset? ClosedAt);
+/// <param name="Partial">The vault holds only the protected objects that moved here, not the whole tenant.</param>
+public sealed record VaultTenant(Guid Tenant, VaultTenantState State, DateTimeOffset AdmittedAt, string AdmittedBy, DateTimeOffset? ClosedAt,
+    bool Partial = false);
 
 public sealed partial class MetadataStore
 {
@@ -34,7 +45,7 @@ public sealed partial class MetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT tenant, state, admitted_ms, admitted_by, closed_ms FROM tenants WHERE tenant = $tenant";
+        command.CommandText = $"SELECT {TenantColumns} FROM tenants WHERE tenant = $tenant";
         command.Parameters.AddWithValue("$tenant", tenant.ToString("D"));
         using var reader = command.ExecuteReader();
         return reader.Read() ? ReadTenant(reader) : null;
@@ -44,7 +55,7 @@ public sealed partial class MetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT tenant, state, admitted_ms, admitted_by, closed_ms FROM tenants ORDER BY admitted_ms, tenant";
+        command.CommandText = $"SELECT {TenantColumns} FROM tenants ORDER BY admitted_ms, tenant";
         using var reader = command.ExecuteReader();
         var list = new List<VaultTenant>();
         while (reader.Read()) list.Add(ReadTenant(reader));
@@ -98,10 +109,75 @@ public sealed partial class MetadataStore
         return (reader.GetInt64(0), reader.GetInt64(1));
     }
 
+    private const string TenantColumns = "tenant, state, admitted_ms, admitted_by, closed_ms, scope";
+
+    internal static string Name(VaultTenantState state) => state switch
+    {
+        VaultTenantState.Left => "left",
+        VaultTenantState.Receiving => "receiving",
+        VaultTenantState.Moved => "moved",
+        _ => "admitted",
+    };
+
+    private static VaultTenantState ParseTenantState(string value) => value switch
+    {
+        "left" => VaultTenantState.Left,
+        "receiving" => VaultTenantState.Receiving,
+        "moved" => VaultTenantState.Moved,
+        "admitted" => VaultTenantState.Admitted,
+        // A state this version does not know (written by hand or by a newer version) never lets anything through.
+        _ => VaultTenantState.Left,
+    };
+
     private static VaultTenant ReadTenant(SqliteDataReader reader) => new(
         Guid.ParseExact(reader.GetString(0), "D"),
-        reader.GetString(1) == "left" ? VaultTenantState.Left : VaultTenantState.Admitted,
+        ParseTenantState(reader.GetString(1)),
         DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)),
         reader.GetString(3),
-        reader.IsDBNull(4) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(4)));
+        reader.IsDBNull(4) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(4)),
+        reader.GetString(5) == "partial");
+
+    /// <summary>
+    /// Whether this vault holds a protected object of a tenant it holds: the last completed move of the object decides (to
+    /// here: yes, away: no); without one, a vault that holds the whole tenant holds all its objects.
+    /// </summary>
+    public bool HoldsObject(Guid tenant, Guid protectedObject)
+    {
+        if (tenant == ProbeTenant) return true;
+        if (FindTenant(tenant) is not { State: VaultTenantState.Admitted } known) return false;
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT direction FROM moves WHERE tenant = $tenant AND protected_object = $object AND status = 'completed'
+            ORDER BY closed_ms DESC, id DESC LIMIT 1
+            """;
+        command.Parameters.AddWithValue("$tenant", tenant.ToString("D"));
+        command.Parameters.AddWithValue("$object", protectedObject.ToString("D"));
+        return command.ExecuteScalar() switch
+        {
+            "in" => true,
+            "out" => false,
+            _ => !known.Partial,
+        };
+    }
+
+    /// <summary>The protected objects of a tenant whose last completed move went in the given direction (in: they are here; out: they left).</summary>
+    public IReadOnlyList<Guid> ObjectsMoved(Guid tenant, string direction)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT m.protected_object FROM moves m
+            WHERE m.tenant = $tenant AND m.protected_object IS NOT NULL AND m.status = 'completed' AND m.direction = $direction
+              AND NOT EXISTS (SELECT 1 FROM moves l WHERE l.tenant = m.tenant AND l.protected_object = m.protected_object AND l.status = 'completed'
+                              AND (l.closed_ms > m.closed_ms OR (l.closed_ms = m.closed_ms AND l.id > m.id)))
+            ORDER BY m.protected_object
+            """;
+        command.Parameters.AddWithValue("$tenant", tenant.ToString("D"));
+        command.Parameters.AddWithValue("$direction", direction);
+        using var reader = command.ExecuteReader();
+        var list = new List<Guid>();
+        while (reader.Read()) list.Add(Guid.Parse(reader.GetString(0)));
+        return list;
+    }
 }

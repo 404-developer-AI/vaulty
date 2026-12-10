@@ -218,7 +218,7 @@ public sealed class BackupDataService(NpgsqlDataSource dataSource, PlatformSetti
             }
             catch (Vaulty.Vault.VaultLegalHoldException)
             {
-                foreach (var (_, done) in releases) await vault.CancelReleaseAsync(tenantId, done.Id, cancellationToken).ConfigureAwait(false);
+                foreach (var (objectId, done) in releases) await vault.CancelReleaseAsync(tenantId, done.Id, cancellationToken, objectId).ConfigureAwait(false);
                 throw new InvalidOperationException("A legal hold on the vault covers this protected object. Its backup data cannot be deleted.");
             }
         }
@@ -284,11 +284,11 @@ public sealed class BackupDataService(NpgsqlDataSource dataSource, PlatformSetti
         if (pending.Count == 0) return [];
         if (vault is null) throw new InvalidOperationException("The vault of this deletion cannot be reached from here.");
         var all = await vault.ReleasesAsync(tenantId, cancellationToken).ConfigureAwait(false);
-        if (pending.FirstOrDefault(p => all.Any(r => r.Id == p.ReleaseId && r.Status == "applied")) is { DisplayName: { } released })
+        if (pending.FirstOrDefault(p => all.Any(r => r.Id == p.ReleaseId && r.ProtectedObjectId == p.Id && r.Status == "applied")) is { DisplayName: { } released })
         {
             throw new InvalidOperationException($"The vault has already released the backup data of {released}; it is deleted and cannot be withdrawn.");
         }
-        foreach (var p in pending) await vault.CancelReleaseAsync(tenantId, p.ReleaseId, cancellationToken).ConfigureAwait(false);
+        foreach (var p in pending) await vault.CancelReleaseAsync(tenantId, p.ReleaseId, cancellationToken, p.Id).ConfigureAwait(false);
         return pending.Select(p => p.ReleaseId).ToArray();
     }
 

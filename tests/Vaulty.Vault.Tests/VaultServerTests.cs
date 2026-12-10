@@ -21,8 +21,13 @@ public sealed class VaultServerTests
         ],
         [VaultRole.Reader] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List, VaultOperation.Status],
         [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete, VaultOperation.Shred],
-        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold, VaultOperation.AdmitTenant],
+        [VaultRole.Admin] =
+        [
+            VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold, VaultOperation.AdmitTenant,
+            VaultOperation.ProposePeer, VaultOperation.Move,
+        ],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
+        [VaultRole.Peer] = [VaultOperation.MovePeer],
     };
 
     [Fact]
@@ -69,6 +74,15 @@ public sealed class VaultServerTests
         VaultOperation.Shred => new HttpRequestMessage(HttpMethod.Post, $"v1/tenants/{Guid.NewGuid():D}/shred"),
         // Admitting a tenant that is already known answers 200.
         VaultOperation.AdmitTenant => new HttpRequestMessage(HttpMethod.Post, $"v1/tenants/{TenantId}"),
+        // An invalid proposal: an allowed call answers 400 and records nothing.
+        VaultOperation.ProposePeer => new HttpRequestMessage(HttpMethod.Post, "v1/peers")
+        {
+            Content = JsonContent.Create(new PeerProposalDto("x", "http://example.com", "", "")),
+        },
+        // An unknown move: an allowed call answers 404.
+        VaultOperation.Move => new HttpRequestMessage(HttpMethod.Delete, $"v1/moves/{new string('0', 32)}"),
+        // Only a confirmed peer reaches what a move covers; every client role is refused.
+        VaultOperation.MovePeer => new HttpRequestMessage(HttpMethod.Get, $"v1/moves/{new string('0', 32)}/objects"),
         _ => throw new ArgumentOutOfRangeException(nameof(operation)),
     };
 
@@ -87,7 +101,8 @@ public sealed class VaultServerTests
         }
 
         var endpoints = Enum.GetValues<VaultOperation>();
-        foreach (var role in Enum.GetValues<VaultRole>())
+        // A peer is never a client certificate (it comes from the console's peer list; see MoveTests).
+        foreach (var role in Enum.GetValues<VaultRole>().Where(r => r != VaultRole.Peer))
         {
             using var client = vault.Client(vault.AddClient(role));
             foreach (var operation in endpoints)
@@ -97,7 +112,8 @@ public sealed class VaultServerTests
                 var ok = operation switch
                 {
                     VaultOperation.Delete or VaultOperation.Shred => response.StatusCode == HttpStatusCode.Conflict,
-                    VaultOperation.CancelRelease or VaultOperation.LegalHold => response.StatusCode == HttpStatusCode.NotFound,
+                    VaultOperation.CancelRelease or VaultOperation.LegalHold or VaultOperation.Move => response.StatusCode == HttpStatusCode.NotFound,
+                    VaultOperation.ProposePeer => response.StatusCode == HttpStatusCode.BadRequest,
                     _ => response.IsSuccessStatusCode,
                 };
                 Assert.True(allowed ? ok : response.StatusCode == HttpStatusCode.Forbidden, $"{role} {operation}: {(int)response.StatusCode}");

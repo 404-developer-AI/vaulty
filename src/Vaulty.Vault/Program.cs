@@ -12,6 +12,9 @@ using Vaulty.Vault;
 //   vaulty-vault clock [confirm]                                          the trusted time; confirm the system clock
 //   vaulty-vault releases                                                 releases and legal holds
 //   vaulty-vault events [<count>]                                         the vault's own log
+//   vaulty-vault identity                                                 this vault's fingerprint for other vaults
+//   vaulty-vault peers [list | confirm <fingerprint> | remove <fingerprint>]   other vaults trusted for moving tenants
+//   vaulty-vault moves                                                    moves of tenants between vaults
 //   vaulty-vault version
 // Client commands are run on the vault's console; pairing from the Vaulty portal replaces them later.
 
@@ -83,12 +86,77 @@ switch (command)
         Console.WriteLine("  In Vaulty: Settings > Storage > Pair a vault. Enter the address and this code.");
         return 0;
     }
+    case "identity":
+    {
+        using var identity = PeerIdentity.LoadOrCreate(options.PeerCertificatePath, options.ServerName, TimeProvider.System);
+        Console.WriteLine();
+        Console.WriteLine($"  This vault:    {options.ServerName}");
+        Console.WriteLine($"  Fingerprint:   {identity.Fingerprint}");
+        Console.WriteLine();
+        Console.WriteLine("  On another vault, confirm this vault as a peer only when its console shows this same fingerprint.");
+        return 0;
+    }
+    case "peers":
+        return Peers(args.Skip(1).ToArray(), new MetadataStore(options.MetadataPath));
+    case "moves":
+    {
+        var metadata = new MetadataStore(options.MetadataPath);
+        foreach (var m in metadata.ListMoves())
+        {
+            var peer = metadata.FindPeer(m.Peer)?.Name ?? m.Peer[..12];
+            Console.WriteLine($"{m.Id}  {MetadataStore.Name(m.Direction),-3} {MetadataStore.Name(m.Status),-9} tenant {m.Tenant} {m.ProtectedObject} " +
+                              $"{(m.Direction == MoveDirection.Out ? "to" : "from")} {peer}  {m.Objects} objects  {m.Error}");
+        }
+        return 0;
+    }
     case "version":
         Console.WriteLine($"Vaulty Vault {ProductInfo.Version}");
         return 0;
     default:
-        Console.Error.WriteLine($"Unknown command '{command}'. Use serve, pair, clients, release-wait, clock, releases, events or version.");
+        Console.Error.WriteLine($"Unknown command '{command}'. Use serve, pair, clients, release-wait, clock, releases, events, identity, peers, moves or version.");
         return 2;
+}
+
+static int Peers(string[] args, MetadataStore metadata)
+{
+    var now = TimeProvider.System.GetUtcNow();
+    switch (args.FirstOrDefault() ?? "list")
+    {
+        case "list":
+            foreach (var p in metadata.ListPeers())
+            {
+                Console.WriteLine($"{p.Fingerprint}  {p.State.ToString().ToLowerInvariant(),-9} {p.Name,-24} {p.Address}  proposed {p.ProposedAt:u} by {p.ProposedBy}");
+            }
+            return 0;
+        case "confirm" when args.Length == 2:
+        {
+            // Only proposed peers can be confirmed, and only here: Vaulty can propose, never confirm.
+            var proposed = metadata.ListPeers().Where(p => p.State == PeerState.Proposed).Select(p => p.Thumbprint);
+            if (PeerIdentity.Resolve(args[1], proposed) is not { } thumbprint || !metadata.ConfirmPeer(thumbprint, now))
+            {
+                Console.Error.WriteLine("No proposed peer has that fingerprint. Run 'vaulty-vault peers' to see them.");
+                return 1;
+            }
+            var peer = metadata.FindPeer(thumbprint)!;
+            metadata.AddEvent(now, AlarmService.Warning, "peer-confirmed", $"Vault {peer.Name} ({peer.Fingerprint}) was confirmed as a peer on the console.", alarm: true);
+            Console.WriteLine($"Confirmed {peer.Name} ({peer.Fingerprint}). Tenants can move between this vault and {peer.Name} once it confirmed this vault too.");
+            return 0;
+        }
+        case "remove" when args.Length == 2:
+        {
+            if (PeerIdentity.Resolve(args[1], metadata.ListPeers().Select(p => p.Thumbprint)) is not { } thumbprint || !metadata.RemovePeer(thumbprint, now))
+            {
+                Console.Error.WriteLine("No peer has that fingerprint.");
+                return 1;
+            }
+            metadata.AddEvent(now, AlarmService.Warning, "peer-removed", $"Peer {PeerIdentity.FingerprintOf(thumbprint)} was removed on the console.", alarm: true);
+            Console.WriteLine("Removed. Moves with it stop at their next step.");
+            return 0;
+        }
+        default:
+            Console.Error.WriteLine("Usage: peers [list] | peers confirm <fingerprint> | peers remove <fingerprint>");
+            return 2;
+    }
 }
 
 static int ReleaseWait(string[] args, MetadataStore metadata)

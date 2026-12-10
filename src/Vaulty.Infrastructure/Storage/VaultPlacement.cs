@@ -103,6 +103,21 @@ public sealed record PlacementCheck(DateTimeOffset CheckedAt, int Tenants, IRead
 public sealed record TenantPlacement(Guid TenantId, string TenantName, Guid VaultId, DateTimeOffset PlacedAt, string Reason);
 
 /// <summary>
+/// Where a tenant's data is: its own vault, and the protected objects that moved to another vault (a split tenant).
+/// </summary>
+public sealed record TenantLayout(VaultSettings Vault, IReadOnlyDictionary<Guid, VaultSettings> Objects)
+{
+    public bool Split => Objects.Count > 0;
+
+    /// <summary>Every vault that holds some of the tenant, its own vault first.</summary>
+    public IReadOnlyList<VaultSettings> Holders =>
+        [Vault, .. Objects.Values.Where(v => v.Id != Vault.Id).DistinctBy(v => v.Id).OrderBy(v => v.Id)];
+
+    /// <summary>The vault of one protected object.</summary>
+    public VaultSettings VaultOf(Guid protectedObjectId) => Objects.TryGetValue(protectedObjectId, out var v) ? v : Vault;
+}
+
+/// <summary>
 /// Which tenant lives on which vault. The list in PostgreSQL is a cache: the vaults themselves are the truth, each knows
 /// the tenants it holds and refuses every other. So a changed row makes the named vault refuse (and raise an alarm on its
 /// own channel, and Vaulty raises one here); a lost row is found again by asking the vaults; and a new tenant is only
@@ -115,6 +130,7 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan AskTimeout = TimeSpan.FromSeconds(20);
     private readonly ConcurrentDictionary<Guid, (Guid Vault, DateTimeOffset At)> _cache = new();
+    private readonly ConcurrentDictionary<Guid, (IReadOnlyDictionary<Guid, Guid> Objects, DateTimeOffset At)> _objects = new();
 
     /// <summary>
     /// The vault of a tenant. With <paramref name="place"/> a tenant that no vault holds yet is placed on the vault the
@@ -147,7 +163,8 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
 
         // No row: the vaults decide. Every vault is asked; one that cannot be asked might hold the tenant.
         var answers = await AskAllAsync(settings.AllVaults, tenantId, cancellationToken).ConfigureAwait(false);
-        var holders = answers.Where(a => a.Tenant is { State: "admitted" }).Select(a => a.Vault).ToList();
+        // A vault that holds only some protected objects of the tenant (it was split) is not its own vault.
+        var holders = answers.Where(a => a.Tenant is { State: "admitted", Partial: false }).Select(a => a.Vault).ToList();
         var unreachable = answers.Where(a => a.Error is not null).ToList();
         await using (var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false))
         {
@@ -221,6 +238,124 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
     }
 
     /// <summary>
+    /// The layout of a tenant: its vault (see <see cref="VaultOfAsync"/>) and the protected objects that live on another
+    /// vault. Null when no vault holds the tenant and <paramref name="place"/> is false.
+    /// </summary>
+    public async Task<TenantLayout?> LayoutAsync(Guid tenantId, bool place, CancellationToken cancellationToken = default)
+    {
+        var vault = await VaultOfAsync(tenantId, place, cancellationToken).ConfigureAwait(false);
+        if (vault is null) return null;
+        var now = clock.GetUtcNow();
+        var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false);
+        if (_objects.TryGetValue(tenantId, out var cached) && now - cached.At < CacheDuration) return Resolve(cached.Objects);
+        var organizationId = await OrganizationOfAsync(tenantId, cancellationToken).ConfigureAwait(false);
+        await using var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false);
+        var rows = (await session.Connection.QueryAsync<(Guid ObjectId, Guid VaultId)>(new CommandDefinition(
+            "SELECT protected_object_id, vault_id FROM vaulty.vault_object_placements WHERE tenant_id = @tenantId", new { tenantId }, session.Transaction,
+            cancellationToken: cancellationToken)).ConfigureAwait(false)).ToDictionary(r => r.ObjectId, r => r.VaultId);
+        _objects[tenantId] = (rows, now);
+        return Resolve(rows);
+
+        TenantLayout Resolve(IReadOnlyDictionary<Guid, Guid> objects)
+        {
+            var placed = new Dictionary<Guid, VaultSettings>();
+            foreach (var (objectId, vaultId) in objects)
+            {
+                if (vaultId == vault.Id) continue;
+                placed[objectId] = settings?.FindVault(vaultId)
+                                   ?? throw new VaultPlacementException($"A protected object of tenant {tenantId} is placed on vault {vaultId}, which is not paired.");
+            }
+            return new TenantLayout(vault, placed);
+        }
+    }
+
+    /// <summary>
+    /// A vault refused a request because the tenant, or a protected object of it, moved to another vault with a receipt.
+    /// Nothing is wrong: the placement follows what the vaults now say (no alert), and the request is tried again.
+    /// </summary>
+    public async Task FollowMoveAsync(Guid tenantId, VaultSettings vault, string operation, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(vault);
+        Forget(tenantId);
+        logger.LogInformation("Vault {Vault} refused {Operation} for tenant {Tenant}: it moved; the placement follows", vault.Label, operation, tenantId);
+        try
+        {
+            await SyncFromVaultsAsync(tenantId, "system:placement", cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is NpgsqlException or InvalidOperationException or ObjectStoreException)
+        {
+            logger.LogWarning(ex, "Could not follow the move of tenant {Tenant} yet", tenantId);
+        }
+    }
+
+    /// <summary>
+    /// Takes the placement of a tenant and its protected objects from the vaults after a move: the tenant's vault is the
+    /// one that holds all of it, and every vault that holds part of it names the protected objects it holds. Changes
+    /// nothing while a vault cannot be asked or the vaults disagree. Returns true when the placement changed.
+    /// </summary>
+    public async Task<bool> SyncFromVaultsAsync(Guid tenantId, string actor, CancellationToken cancellationToken = default)
+    {
+        var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false);
+        if (settings is not { IsVault: true }) return false;
+        var answers = await AskAllAsync(settings.AllVaults, tenantId, cancellationToken).ConfigureAwait(false);
+        if (answers.Any(a => a.Error is not null)) return false;
+        var whole = answers.Where(a => a.Tenant is { State: "admitted", Partial: false }).Select(a => a.Vault).ToList();
+        if (whole.Count != 1) return false;
+        var objects = new Dictionary<Guid, Guid>();
+        foreach (var a in answers.Where(a => a.Tenant is { State: "admitted", Partial: true }))
+        {
+            foreach (var o in a.Tenant!.ProtectedObjects ?? []) objects[o] = a.Vault.Id;
+        }
+        var organizationId = await OrganizationOfAsync(tenantId, cancellationToken).ConfigureAwait(false);
+        await using var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false);
+        await session.Connection.ExecuteAsync(new CommandDefinition("SELECT pg_advisory_xact_lock(hashtextextended(@key, 0))",
+            new { key = $"vault-placement:{tenantId:D}" }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        var listed = await ListedAsync(session, tenantId, cancellationToken).ConfigureAwait(false);
+        var before = (await session.Connection.QueryAsync<(Guid ObjectId, Guid VaultId)>(new CommandDefinition(
+            "SELECT protected_object_id, vault_id FROM vaulty.vault_object_placements WHERE tenant_id = @tenantId", new { tenantId }, session.Transaction,
+            cancellationToken: cancellationToken)).ConfigureAwait(false)).ToDictionary(r => r.ObjectId, r => r.VaultId);
+        var changed = false;
+        var now = clock.GetUtcNow();
+        if (listed != whole[0].Id)
+        {
+            await session.Connection.ExecuteAsync(new CommandDefinition(
+                """
+                INSERT INTO vaulty.vault_placements (organization_id, tenant_id, vault_id, placed_at, reason)
+                VALUES (@organizationId, @tenantId, @vault, @now, 'moved')
+                ON CONFLICT (tenant_id) DO UPDATE SET vault_id = excluded.vault_id, placed_at = excluded.placed_at, reason = excluded.reason
+                """, new { organizationId, tenantId, vault = whole[0].Id, now }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+            changed = true;
+        }
+        // Objects that came back to the tenant's vault, or whose rows name another vault than the one holding them.
+        foreach (var (objectId, vaultId) in before.Where(b => !objects.TryGetValue(b.Key, out var v) || v != b.Value))
+        {
+            await session.Connection.ExecuteAsync(new CommandDefinition("DELETE FROM vaulty.vault_object_placements WHERE protected_object_id = @objectId",
+                new { objectId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+            changed = true;
+            _ = vaultId;
+        }
+        foreach (var (objectId, vaultId) in objects.Where(o => !before.TryGetValue(o.Key, out var v) || v != o.Value))
+        {
+            // Only protected objects Vaulty knows; a vault that names another one is ignored here.
+            changed |= await session.Connection.ExecuteAsync(new CommandDefinition(
+                """
+                INSERT INTO vaulty.vault_object_placements (organization_id, tenant_id, protected_object_id, vault_id, placed_at)
+                SELECT @organizationId, @tenantId, o.id, @vaultId, @now FROM vaulty.protected_objects o WHERE o.id = @objectId AND o.tenant_id = @tenantId
+                ON CONFLICT (protected_object_id) DO UPDATE SET vault_id = excluded.vault_id, placed_at = excluded.placed_at
+                """, new { organizationId, tenantId, objectId, vaultId, now }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false) > 0;
+        }
+        if (changed)
+        {
+            await AuditLog.WriteAsync(session, actor, "tenant.placement_moved", $"tenant:{tenantId}",
+                new { vault = whole[0].Id, previous = listed, objects = objects.Select(o => new { protected_object = o.Key, vault = o.Value }) }, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        await session.CommitAsync(cancellationToken).ConfigureAwait(false);
+        Forget(tenantId);
+        return changed;
+    }
+
+    /// <summary>
     /// A vault refused a request for a tenant it does not hold: the list named the wrong vault. Raises a critical alert on the
     /// tenant and forgets the cached placement; the request itself has failed and nothing was changed.
     /// </summary>
@@ -245,7 +380,11 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
     }
 
     /// <summary>Forgets the cached placement of a tenant.</summary>
-    public void Forget(Guid tenantId) => _cache.TryRemove(tenantId, out _);
+    public void Forget(Guid tenantId)
+    {
+        _cache.TryRemove(tenantId, out _);
+        _objects.TryRemove(tenantId, out _);
+    }
 
     /// <summary>The capacity of every paired vault, read with the reader certificate.</summary>
     public async Task<IReadOnlyList<VaultCapacity>> CapacitiesAsync(CancellationToken cancellationToken = default)
@@ -287,7 +426,7 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
                 using var http = connection.CreateHttpClient(AskTimeout);
                 foreach (var t in await new VaultApi(http).TenantsAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    if (t.State != "admitted") continue;
+                    if (t.State != "admitted" || t.Partial) continue;
                     if (!held.TryGetValue(t.Tenant, out var list)) held[t.Tenant] = list = [];
                     list.Add(vault.Id);
                 }
@@ -567,8 +706,15 @@ public sealed class PlacementGuardedStore(VaultObjectStore inner, VaultSettings 
 
     private async Task ReportAsync(VaultTenantUnknownException ex, string operation, CancellationToken cancellationToken)
     {
-        if (ex.TenantId is { } tenant) await placement.ReportRefusalAsync(tenant, vault, operation, CancellationToken.None).ConfigureAwait(false);
         _ = cancellationToken;
+        if (ex.TenantId is not { } tenant) return;
+        if (ex.Moved)
+        {
+            // Moved with a receipt: the placement follows; the caller tries again (on the vault that holds it now).
+            await placement.FollowMoveAsync(tenant, vault, operation, CancellationToken.None).ConfigureAwait(false);
+            throw new VaultPlacementException(ex.Message + " The placement follows the move; try again.", transient: true);
+        }
+        await placement.ReportRefusalAsync(tenant, vault, operation, CancellationToken.None).ConfigureAwait(false);
     }
 }
 

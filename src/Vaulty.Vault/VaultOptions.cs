@@ -72,6 +72,9 @@ public sealed class VaultOptions
     /// </summary>
     public string MetadataCopyDirectory { get; set; } = "";
 
+    /// <summary>How often the vault takes a step in the moves it receives from other vaults.</summary>
+    public TimeSpan MoveInterval { get; set; } = TimeSpan.FromSeconds(15);
+
     /// <summary>The vault's own alarm channel, independent of Vaulty.</summary>
     public AlarmOptions Alarms { get; set; } = new();
 
@@ -80,4 +83,7 @@ public sealed class VaultOptions
     internal string MetadataPath => Path.Combine(StateDirectory, "vault.db");
 
     internal string ServerCertificatePath => Path.Combine(StateDirectory, "server.pfx");
+
+    /// <summary>The vault's identity towards other vaults (see <see cref="PeerIdentity"/>).</summary>
+    internal string PeerCertificatePath => Path.Combine(StateDirectory, "peer.pfx");
 }

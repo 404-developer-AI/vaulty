@@ -26,6 +26,8 @@ public sealed class ShredService(MetadataStore metadata, FileObjectStore store, 
     {
         if (clock is TrustedClock { IsSuspicious: true }) return (ShredOutcome.Waiting, "The vault's clock is not trusted right now.");
         var (released, held) = metadata.TenantState(tenant);
+        // A tenant that moved to another vault with a valid receipt is released here as a whole.
+        released |= metadata.FindTenant(tenant)?.State == VaultTenantState.Moved;
         if (held)
         {
             alarms.Raise(AlarmService.Warning, "shred-refused", $"Shredding tenant {tenant}, asked by {requestedBy}, was refused: a legal hold covers it.");

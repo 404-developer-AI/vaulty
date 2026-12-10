@@ -99,8 +99,9 @@ public sealed class HostDiskActivities(HostDiskMonitor monitor)
 }
 
 /// <summary>
-/// Every five minutes: reads the capacity of every paired vault and raises or closes its alerts (no new tenants from 80 %,
-/// move from 85 %, add a vault from 90 %, unreachable). Does nothing when the storage is not vaults.
+/// Every five minutes: follows the moves between vaults, then reads the capacity of every paired vault and raises or
+/// closes its alerts (no new tenants from 80 %, move from 85 %, add a vault from 90 %, unreachable). Does nothing when
+/// the storage is not vaults.
 /// </summary>
 [Workflow]
 public sealed class VaultWatchWorkflow
@@ -113,6 +114,8 @@ public sealed class VaultWatchWorkflow
     {
         try
         {
+            // Moves between vaults first: a completed move moves the placement before the capacities are read.
+            if (Workflow.Patched("vault-moves")) await Workflow.ExecuteActivityAsync((VaultWatchActivities a) => a.FollowMovesAsync(), ActivityPolicies.Database());
             return await Workflow.ExecuteActivityAsync((VaultWatchActivities a) => a.CheckAsync(), ActivityPolicies.Database());
         }
         catch (Temporalio.Exceptions.ActivityFailureException)
@@ -122,8 +125,12 @@ public sealed class VaultWatchWorkflow
     }
 }
 
-public sealed class VaultWatchActivities(Vaulty.Infrastructure.Storage.VaultPlacement placement)
+public sealed class VaultWatchActivities(Vaulty.Infrastructure.Storage.VaultPlacement placement, Vaulty.Infrastructure.Storage.VaultMoves moves)
 {
+    /// <summary>Follows the moves between vaults; returns the number that completed or ended.</summary>
+    [Activity("VaultFollowMoves")]
+    public Task<int> FollowMovesAsync() => moves.FollowAsync(ActivityExecutionContext.Current.CancellationToken);
+
     /// <summary>Returns the number of vaults that take no new tenants or cannot be reached.</summary>
     [Activity("VaultCapacityCheck")]
     public async Task<int> CheckAsync()

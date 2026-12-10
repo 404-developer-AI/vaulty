@@ -133,10 +133,51 @@ public sealed partial class MetadataStore
                 PRAGMA user_version = 3;
                 COMMIT;
                 """);
+            version = 3;
+        }
+        if (version == 3)
+        {
+            // Version 4: other vaults confirmed as peers on the console, and moves of tenants or protected objects between
+            // vaults. A tenant's scope says whether this vault holds all of it or only the protected objects moved here.
+            Execute(connection, """
+                BEGIN;
+                CREATE TABLE peers (
+                    thumbprint        TEXT PRIMARY KEY NOT NULL,
+                    name              TEXT NOT NULL,
+                    address           TEXT NOT NULL,
+                    server_thumbprint TEXT NOT NULL,
+                    certificate       BLOB NOT NULL,
+                    state             TEXT NOT NULL,
+                    proposed_ms       INTEGER NOT NULL,
+                    proposed_by       TEXT NOT NULL,
+                    confirmed_ms      INTEGER NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE moves (
+                    id               TEXT PRIMARY KEY NOT NULL,
+                    direction        TEXT NOT NULL,
+                    tenant           TEXT NOT NULL,
+                    protected_object TEXT NULL,
+                    peer             TEXT NOT NULL,
+                    status           TEXT NOT NULL,
+                    created_ms       INTEGER NOT NULL,
+                    frozen_ms        INTEGER NULL,
+                    closed_ms        INTEGER NULL,
+                    objects          INTEGER NOT NULL DEFAULT 0,
+                    bytes            INTEGER NOT NULL DEFAULT 0,
+                    digest           TEXT NULL,
+                    receipt          TEXT NULL,
+                    error            TEXT NULL,
+                    requested_by     TEXT NOT NULL
+                ) WITHOUT ROWID;
+                CREATE INDEX moves_by_tenant ON moves (tenant, status);
+                ALTER TABLE tenants ADD COLUMN scope TEXT NOT NULL DEFAULT 'full';
+                PRAGMA user_version = 4;
+                COMMIT;
+                """);
         }
     }
 
-    public const int SchemaVersion = 3;
+    public const int SchemaVersion = 4;
 
     private static long Scalar(SqliteConnection connection, string sql)
     {
@@ -337,7 +378,8 @@ public sealed partial class MetadataStore
 
     private static VaultClient ReadClient(SqliteDataReader reader)
     {
-        // An unknown role in the table (written by hand) never grants anything: it reads as revoked.
+        // An unknown role in the table (written by hand) never grants anything: it reads as revoked. So does "peer": peers
+        // come from the console's peer list, never from the client table.
         var known = VaultPermissions.TryParse(reader.GetString(1), out var role);
         var revoked = reader.IsDBNull(4) ? (DateTimeOffset?)null : ParseTime(reader.GetString(4));
         return new VaultClient(reader.GetString(0), role, reader.GetString(2), ParseTime(reader.GetString(3)),

@@ -162,6 +162,34 @@ All notable changes to this project are documented in this file. The format foll
 - `vaulty-recover` goes through every paired vault: `--vaults <file>` reads the recovery file from Settings > Storage
   (one read-only certificate per vault), or `--vault`, `--vault-thumbprint` and `--vault-certificate` are given once
   per vault. Every vault is asked whether it holds the tenant and the one that does is read; none or several is refused.
+- Moving between vaults with a receipt. A tenant, or one protected object of it, moves from one vault to another
+  (Settings > Storage > Moves) while backups and restores go on. Vaulty only asks: the first vault starts the move, the
+  second receives it and copies every object, checking each against the first vault's SHA-256. When it has caught up,
+  the first vault holds writes for the tenant for a moment (a transient refusal, Vaulty tries again), the second copies
+  the rest together with the end dates, claims, snapshots, pending releases with their original dates and legal holds,
+  checks everything again and signs a receipt over all of it. Only with a valid receipt does the first vault let go:
+  it serves the tenant no more (status 421 "tenant-moved"), and its copy becomes removable for garbage collection. A
+  move can be cancelled until then and moves nothing.
+- Vaults trust each other only for moves and only after an operator confirmed the other vault's fingerprint on each
+  console (`vaulty vault identity`, `vaulty vault peers confirm <fingerprint>`); Vaulty can propose, never confirm. A
+  confirmed peer can fetch what a move to it covers while that move is under way, and nothing else. Each vault has its
+  own identity certificate (ECDSA P-256) for this; the receipt is signed with it.
+- The first vault refuses a receipt that another key signed, that belongs to another move or tenant, that covers less
+  than it holds, or that was used before, each with a critical alarm on its own channel; it removes nothing without a
+  valid receipt, also not when Vaulty's garbage collection asks.
+- A tenant larger than a vault can be split per protected object: the moved object backs up to its new vault with its
+  own chunk index there, its tenant's other objects stay; reading, restoring, verifying and the recovery tool read from
+  every vault of the tenant, key files go to all of them, and releases, legal holds and shredding of the whole tenant
+  apply on every vault. Placement follows a move by itself (no alert); a split tenant does not move as a whole, and a
+  moved object does not move again yet.
+- Vault console commands `identity`, `peers [confirm|remove <fingerprint>]` and `moves`; the answers file of a vault
+  takes `peers` (the other vaults' addresses), for which the firewall opens the storage port in both directions.
+- Database migration 0026 (additions only): the moves Vaulty started, the placement of moved protected objects, the
+  chunk index per other vault and the packs that left a tenant's own vault.
+- Tests: crash injection at every step of a move (and at random points, many times), each time with at least one
+  complete copy; forged, foreign and reused receipts; Vaulty's own certificates trying to remove data during a move;
+  and against PostgreSQL two vaults behind Vaulty with real backups: a tenant and a protected object move while
+  backups go on, the first vault's copy is cleaned up and the tenant verifies on the second vault.
 
 ### Changed
 

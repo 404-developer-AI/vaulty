@@ -17,6 +17,9 @@ vault:
   listen_address: 10.20.0.10
   port: 8475
   allow_from: 10.20.0.5
+  # Other vaults that tenants may move to and from (address, or address:port when theirs differs). Optional; each must
+  # also be confirmed on this console with 'vaulty-vault peers confirm <fingerprint>'.
+  # peers: 10.20.0.11
   # monthly (the first Saturday) or weekly (every Saturday), at 06:00.
   scrub: monthly
   # Independent time servers (at least three).

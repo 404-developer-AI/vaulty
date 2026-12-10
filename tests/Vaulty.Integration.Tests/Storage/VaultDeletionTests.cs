@@ -56,7 +56,7 @@ internal sealed class TestVaultControl(LocalVault vault, IReadOnlyDictionary<str
     public Task<ReleaseDto> RequestReleaseAsync(Guid tenantId, Guid? protectedObjectId, CancellationToken cancellationToken = default) =>
         WithAsync(VaultRoleNames.Admin, api => api.RequestReleaseAsync(tenantId, protectedObjectId, cancellationToken));
 
-    public Task<ReleaseDto?> CancelReleaseAsync(Guid tenantId, long releaseId, CancellationToken cancellationToken = default) =>
+    public Task<ReleaseDto?> CancelReleaseAsync(Guid tenantId, long releaseId, CancellationToken cancellationToken = default, Guid? protectedObjectId = null) =>
         WithAsync(VaultRoleNames.Admin, api => api.CancelReleaseAsync(releaseId, cancellationToken));
 
     public Task<IReadOnlyList<ReleaseDto>> ReleasesAsync(Guid tenantId, CancellationToken cancellationToken = default) =>

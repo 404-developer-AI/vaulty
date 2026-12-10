@@ -76,6 +76,9 @@ public static class VaultServer
             : new NoKeyVolumes());
         builder.Services.AddSingleton<ILoginWatcher, WhoLoginWatcher>();
         builder.Services.AddSingleton<ShredService>();
+        builder.Services.AddSingleton(_ => PeerIdentity.LoadOrCreate(options.PeerCertificatePath, options.ServerName, TimeProvider.System));
+        builder.Services.AddSingleton<MoveService>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<MoveService>());
         builder.WebHost.ConfigureKestrel(kestrel =>
         {
             kestrel.AddServerHeader = false;
@@ -238,7 +241,7 @@ public static class VaultServer
 
         v1.MapPost("/releases", async (ReleaseRequest request, HttpContext http, ReleaseService releases, MetadataStore metadata, CancellationToken ct) =>
         {
-            if (request.TenantId != Guid.Empty && !metadata.KnowsTenant(request.TenantId)) return TenantGate.Refuse(http, request.TenantId);
+            if (request.TenantId != Guid.Empty && TenantGate.Check(http, request.TenantId, request.ProtectedObjectId, null, write: true) is { } gate) return gate;
             var (refusal, release, created) = await releases.RequestAsync(request, ClientName(http), ct).ConfigureAwait(false);
             return refusal switch
             {
@@ -253,14 +256,14 @@ public static class VaultServer
             await releases.CancelAsync(id, ClientName(http), ct).ConfigureAwait(false) is { } cancelled ? Results.Ok(Dto.From(cancelled)) : Results.NotFound())
             .AddEndpointFilter(new RequireOperation(VaultOperation.CancelRelease));
 
-        v1.MapPost("/legal-holds", async (LegalHoldRequest request, HttpContext http, ReleaseService releases, MetadataStore metadata, CancellationToken ct) =>
+        v1.MapPost("/legal-holds", async (LegalHoldRequest request, HttpContext http, ReleaseService releases, CancellationToken ct) =>
             request.TenantId == Guid.Empty ? Results.BadRequest("A tenant is required.")
-            : !metadata.KnowsTenant(request.TenantId) ? TenantGate.Refuse(http, request.TenantId)
+            : TenantGate.Check(http, request.TenantId, request.ProtectedObjectId, null, write: true) is { } gate ? gate
             : Results.Ok((await releases.PlaceHoldAsync(request, ClientName(http), ct).ConfigureAwait(false)).Select(Dto.From)))
             .AddEndpointFilter(new RequireOperation(VaultOperation.LegalHold));
 
-        v1.MapPost("/legal-holds/lift", (LegalHoldRequest request, HttpContext http, ReleaseService releases, MetadataStore metadata) =>
-            !metadata.KnowsTenant(request.TenantId) ? TenantGate.Refuse(http, request.TenantId)
+        v1.MapPost("/legal-holds/lift", (LegalHoldRequest request, HttpContext http, ReleaseService releases) =>
+            TenantGate.Check(http, request.TenantId, request.ProtectedObjectId, null, write: true) is { } gate ? gate
             : releases.LiftHold(request, ClientName(http)) ? Results.NoContent() : Results.NotFound())
             .AddEndpointFilter(new RequireOperation(VaultOperation.LegalHold));
 
@@ -279,10 +282,12 @@ public static class VaultServer
             if (tenant == MetadataStore.ProbeTenant) return Results.BadRequest("The probe tenant cannot be admitted.");
             var before = metadata.FindTenant(tenant);
             var now = metadata.AdmitTenant(tenant, clock.GetUtcNow(), ClientName(http));
-            if (now.State == VaultTenantState.Left)
+            if (now.State != VaultTenantState.Admitted)
             {
-                alarms.Raise(AlarmService.Warning, "admit-refused", $"Admitting tenant {tenant}, asked by {ClientName(http)}, was refused: it left this vault.");
-                return Results.Conflict(new UnknownTenantDto("tenant-left", tenant));
+                // A tenant that left never comes back; one that moved away or is being received comes (back) only by a move.
+                var error = now.State switch { VaultTenantState.Left => "tenant-left", VaultTenantState.Moved => TenantGate.TenantMovedError, _ => "tenant-receiving" };
+                alarms.Raise(AlarmService.Warning, "admit-refused", $"Admitting tenant {tenant}, asked by {ClientName(http)}, was refused: {error}.");
+                return Results.Conflict(new UnknownTenantDto(error, tenant));
             }
             if (before is null) alarms.Raise(AlarmService.Info, "tenant-admitted", $"Tenant {tenant} was admitted, asked by {ClientName(http)}.", alarm: false);
             return before is null ? Results.Created((string?)null, TenantDto(now, metadata)) : Results.Ok(TenantDto(now, metadata));
@@ -297,9 +302,10 @@ public static class VaultServer
                 case VaultTenantState.Left:
                     // Shredded before: asking again changes nothing.
                     return Results.NoContent();
-                case null:
+                case null or VaultTenantState.Receiving:
                     return TenantGate.Refuse(http, tenant);
             }
+            // A tenant that moved away keeps its state: its keys here go, and it may come back by a move with new key files.
             var (outcome, message) = await shredding.ShredAsync(tenant, ClientName(http), ct).ConfigureAwait(false);
             if (outcome == ShredOutcome.Shredded) metadata.CloseTenant(tenant, clock.GetUtcNow());
             return outcome switch
@@ -310,12 +316,183 @@ public static class VaultServer
                 _ => Results.Conflict(new ShredRefusalDto("waiting", message)),
             };
         }).AddEndpointFilter(new RequireOperation(VaultOperation.Shred));
+
+        MapMoves(v1, serverCertificate);
     }
+
+    /// <summary>Peers and moves between vaults (see <see cref="MoveService"/>).</summary>
+    private static void MapMoves(RouteGroupBuilder v1, X509Certificate2 serverCertificate)
+    {
+        var serverThumbprint = CertificateThumbprint.Of(serverCertificate);
+
+        v1.MapGet("/identity", (PeerIdentity identity, VaultOptions options) => Results.Ok(identity.ToDto(options.ServerName, serverThumbprint)))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.Status));
+
+        v1.MapGet("/peers", (MetadataStore metadata) => Results.Ok(metadata.ListPeers().Select(PeerDto)))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.Status));
+
+        // Vaulty proposes another vault; it is trusted for nothing until an operator confirms its fingerprint on this console.
+        v1.MapPost("/peers", (PeerProposalDto proposal, HttpContext http, MetadataStore metadata, PeerIdentity identity, AlarmService alarms, TimeProvider clock) =>
+        {
+            if (!Uri.TryCreate(proposal.Address, UriKind.Absolute, out var address) || address.Scheme != Uri.UriSchemeHttps
+                || proposal.ServerThumbprint is not { Length: 64 } || !proposal.ServerThumbprint.All(Uri.IsHexDigit) || string.IsNullOrWhiteSpace(proposal.Name))
+            {
+                return Results.BadRequest("Invalid peer.");
+            }
+            byte[] der;
+            string thumbprint;
+            try
+            {
+                der = Convert.FromBase64String(proposal.PeerCertificate);
+                using var certificate = X509CertificateLoader.LoadCertificate(der);
+                using var key = certificate.GetECDsaPublicKey();
+                if (key is null) return Results.BadRequest("The peer certificate has no ECDSA key.");
+                thumbprint = CertificateThumbprint.Of(certificate);
+            }
+            catch (Exception ex) when (ex is FormatException or System.Security.Cryptography.CryptographicException)
+            {
+                return Results.BadRequest("Invalid peer certificate.");
+            }
+            if (thumbprint == identity.Thumbprint || metadata.FindClient(thumbprint) is not null) return Results.BadRequest("That certificate is not another vault.");
+            var before = metadata.FindPeer(thumbprint);
+            var peer = metadata.ProposePeer(new VaultPeer(thumbprint, proposal.Name.Trim(), address.GetLeftPart(UriPartial.Authority) + "/",
+                proposal.ServerThumbprint.ToLowerInvariant(), der, PeerState.Proposed, clock.GetUtcNow(), ClientName(http), null));
+            if (before?.State != PeerState.Confirmed && peer.State == PeerState.Proposed)
+            {
+                alarms.Raise(AlarmService.Warning, "peer-proposed",
+                    $"{ClientName(http)} proposes vault {peer.Name} at {peer.Address} as a peer for moving tenants, fingerprint {peer.Fingerprint}. " +
+                    $"It is trusted for nothing until you compare the fingerprint with 'vaulty-vault identity' on that vault's console and run here: vaulty-vault peers confirm {peer.Fingerprint}");
+            }
+            return Results.Ok(PeerDto(peer));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.ProposePeer));
+
+        v1.MapGet("/moves", (MetadataStore metadata) => Results.Ok(metadata.ListMoves().Select(m => MoveDto(m, metadata))))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.Status));
+
+        v1.MapPost("/moves", (StartMoveRequest request, HttpContext http, MoveService moves, MetadataStore metadata) =>
+        {
+            var (refusal, move) = moves.Start(request, ClientName(http));
+            return move is not null ? Results.Created((string?)null, MoveDto(move, metadata)) : Results.Conflict(new MoveRefusalDto(refusal!.Error, refusal.Message));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.Move));
+
+        v1.MapPost("/moves/incoming", async (ReceiveMoveRequest request, HttpContext http, MoveService moves, MetadataStore metadata, CancellationToken ct) =>
+        {
+            var (refusal, move) = await moves.ReceiveAsync(request, ClientName(http), ct).ConfigureAwait(false);
+            return move is not null ? Results.Created((string?)null, MoveDto(move, metadata)) : Results.Conflict(new MoveRefusalDto(refusal!.Error, refusal.Message));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.Move));
+
+        v1.MapDelete("/moves/{id}", (string id, HttpContext http, MoveService moves, MetadataStore metadata) =>
+            metadata.FindMove(id) is null ? Results.NotFound()
+            : moves.Cancel(id, ClientName(http)) ? Results.Ok(MoveDto(metadata.FindMove(id)!, metadata))
+            : Results.Conflict(new MoveRefusalDto("not-cancellable", "This move can no longer be cancelled here.")))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.Move));
+
+        // The move itself: the portal (status), or the peer the move goes to.
+        v1.MapGet("/moves/{id}", (string id, HttpContext http, MetadataStore metadata) =>
+            metadata.FindMove(id) is not { } move ? Results.NotFound()
+            : MoveAccess(http, move, VaultOperation.Status) ?? Results.Ok(MoveDto(move, metadata)));
+
+        // What a move covers, for the peer it goes to only, while it is under way.
+        v1.MapGet("/moves/{id}/objects", (string id, string? after, int? limit, HttpContext http, MetadataStore metadata) =>
+            SourceMove(http, metadata, id, out var move) ?? Page(metadata.ScopeObjects(move!, after, Take(limit) + 1), limit, o => o.Key,
+                (items, next) => new MoveObjectsPage(items, next)));
+
+        v1.MapGet("/moves/{id}/claims", (string id, string? after, int? limit, HttpContext http, MetadataStore metadata) =>
+            SourceMove(http, metadata, id, out var move) ?? Page(metadata.ScopeClaims(move!, after, Take(limit) + 1), limit, c => $"{c.Key}|{c.ProtectedObjectId:D}",
+                (items, next) => new MoveClaimsPage(items, next)));
+
+        v1.MapGet("/moves/{id}/snapshots", (string id, string? after, int? limit, HttpContext http, MetadataStore metadata) =>
+            SourceMove(http, metadata, id, out var move) ?? Page(metadata.ScopeSnapshots(move!, after, Take(limit) + 1), limit, s => s.SnapshotId.ToString("D"),
+                (items, next) => new MoveSnapshotsPage(items, next)));
+
+        v1.MapGet("/moves/{id}/state", (string id, HttpContext http, MetadataStore metadata) =>
+            SourceMove(http, metadata, id, out var move) ?? Results.Ok(metadata.ScopeState(move!)));
+
+        v1.MapGet("/moves/{id}/content/{**key}", (string id, string key, HttpContext http, HttpResponse response, MetadataStore metadata, FileObjectStore store) =>
+        {
+            if (SourceMove(http, metadata, id, out var move) is { } refused) return refused;
+            if (!metadata.InScope(move!, key)) return Results.NotFound();
+            var info = store.Head(key);
+            var stream = info is null ? null : store.Open(key);
+            if (info is null || stream is null) return Results.NotFound();
+            response.Headers[Sha256Header] = Convert.ToHexStringLower(info.Sha256);
+            return Results.File(stream, "application/octet-stream");
+        });
+
+        v1.MapPost("/moves/{id}/freeze", (string id, HttpContext http, MetadataStore metadata, MoveService moves) =>
+            SourceMove(http, metadata, id, out var move) ?? (moves.Freeze(move!) ? Results.NoContent()
+                : Results.Conflict(new MoveRefusalDto("not-copying", "This move is not copying."))));
+
+        // A receipt: from the peer the move goes to, or carried by Vaulty's administration certificate. Either way only its
+        // signature and its content count.
+        v1.MapPost("/moves/{id}/receipt", (string id, MoveReceiptDto receipt, HttpContext http, MetadataStore metadata, MoveService moves) =>
+        {
+            if (metadata.FindMove(id) is { } move && MoveAccess(http, move, VaultOperation.Move) is { } refused) return refused;
+            var (problem, completed) = moves.AcceptReceipt(id, receipt, ClientName(http));
+            return problem == ReceiptProblem.None
+                ? Results.Ok(MoveDto(completed!, metadata))
+                : Results.Conflict(new MoveRefusalDto(problem == ReceiptProblem.AlreadyUsed ? "already-used" : "receipt-refused", MoveReceipts.Explain(problem)));
+        });
+
+        // After a completed move: what of it garbage collection may remove here now.
+        v1.MapGet("/moves/{id}/deletable", (string id, string? after, int? limit, MetadataStore metadata, TimeProvider clock) =>
+        {
+            if (metadata.FindMove(id) is not { } move) return Results.NotFound();
+            var take = Math.Clamp(limit ?? DefaultListLimit, 1, MaxListLimit);
+            if (metadata.MovedDeletable(move, after, take + 1, clock.GetUtcNow(), LockRules.UnclaimedGrace) is not { } keys) return Results.Ok(new DeletableDto([], null));
+            var page = keys.Take(take).ToList();
+            return Results.Ok(new DeletableDto(page, keys.Count > take ? page[^1] : null));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.Delete));
+    }
+
+    private static int Take(int? limit) => Math.Clamp(limit ?? DefaultListLimit, 1, MaxListLimit);
+
+    private static IResult Page<T, TPage>(IReadOnlyList<T> items, int? limit, Func<T, string> cursor, Func<IReadOnlyList<T>, string?, TPage> make)
+    {
+        var take = Take(limit);
+        var page = items.Take(take).ToList();
+        return Results.Ok(make(page, items.Count > take ? cursor(page[^1]) : null));
+    }
+
+    /// <summary>
+    /// Allows a call about a move for a role that may do <paramref name="operation"/>, or for the peer the move goes to (or
+    /// comes from); null when allowed, else 403.
+    /// </summary>
+    private static IResult? MoveAccess(HttpContext http, VaultMove move, VaultOperation operation)
+    {
+        if (http.Items[ClientAuthentication.ClientItem] is not VaultClient client) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (client.Role == VaultRole.Peer ? client.Thumbprint == move.Peer : VaultPermissions.Allows(client.Role, operation)) return null;
+        http.RequestServices.GetRequiredService<ILogger<RequireOperation>>().LogWarning("Refused {Path} for {Client}", http.Request.Path, client.Name);
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
+
+    /// <summary>A move away from this vault that the calling peer receives and that is still under way; else the refusal.</summary>
+    private static IResult? SourceMove(HttpContext http, MetadataStore metadata, string id, out VaultMove? move)
+    {
+        move = metadata.FindMove(id);
+        if (http.Items[ClientAuthentication.ClientItem] is not VaultClient { Role: VaultRole.Peer } client
+            || (move is not null && client.Thumbprint != move.Peer))
+        {
+            http.RequestServices.GetRequiredService<ILogger<RequireOperation>>().LogWarning("Refused {Path}: not the peer of this move", http.Request.Path);
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+        if (move is not { Direction: MoveDirection.Out, Status: MoveStatus.Copying or MoveStatus.Frozen }) return Results.NotFound();
+        return null;
+    }
+
+    private static PeerDto PeerDto(VaultPeer peer) => new(peer.Thumbprint, peer.Fingerprint, peer.Name, peer.Address,
+        peer.State.ToString().ToLowerInvariant(), peer.ProposedAt, peer.ConfirmedAt);
+
+    private static MoveDto MoveDto(VaultMove move, MetadataStore metadata) => new(move.Id, MetadataStore.Name(move.Direction), move.Tenant,
+        move.ProtectedObject, move.Peer, metadata.FindPeer(move.Peer)?.Name ?? move.Peer[..12], MetadataStore.Name(move.Status), move.CreatedAt,
+        move.FrozenAt, move.ClosedAt, move.Objects, move.Bytes, move.Error, move.ReceiptHash);
 
     private static VaultTenantDto TenantDto(VaultTenant tenant, MetadataStore metadata)
     {
         var (objects, bytes) = metadata.TenantTotals(tenant.Tenant);
-        return new VaultTenantDto(tenant.Tenant, tenant.State == VaultTenantState.Left ? "left" : "admitted", tenant.AdmittedAt, tenant.ClosedAt, objects, bytes);
+        var moved = metadata.ObjectsMoved(tenant.Tenant, "out");
+        return new VaultTenantDto(tenant.Tenant, MetadataStore.Name(tenant.State), tenant.AdmittedAt, tenant.ClosedAt, objects, bytes, tenant.Partial,
+            tenant.Partial ? metadata.ObjectsMoved(tenant.Tenant, "in") : null, moved.Count > 0 ? moved : null);
     }
 
     private static string ClientName(HttpContext http) =>

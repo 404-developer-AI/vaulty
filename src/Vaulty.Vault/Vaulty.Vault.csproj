@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Vaulty.Vault.Tests" />
+    <InternalsVisibleTo Include="Vaulty.Integration.Tests" />
   </ItemGroup>
 
 </Project>

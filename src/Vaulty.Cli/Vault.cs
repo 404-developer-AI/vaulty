@@ -212,8 +212,9 @@ public static class VaultSteps
     }
 
     /// <summary>
-    /// In: only the Vaulty hosts, only to the storage port. Out: name resolution, the address lease, time, the package
-    /// mirrors and the alarm channel (443 also carries a webhook). Everything else is refused both ways.
+    /// In: only the Vaulty hosts (and the peer vaults), only to the storage port. Out: name resolution, the address lease,
+    /// time, the package mirrors, the alarm channel (443 also carries a webhook) and the peer vaults' storage ports.
+    /// Everything else is refused both ways.
     /// </summary>
     public static IReadOnlyList<string[]> FirewallRules(InstallAnswers answers)
     {
@@ -235,6 +236,13 @@ public static class VaultSteps
         foreach (var source in vault.AllowFrom)
         {
             rules.Add(["allow", "in", "from", source, "to", vault.ListenAddress, "port", vault.Port.ToString(CultureInfo.InvariantCulture), "proto", "tcp", "comment", "vaulty"]);
+        }
+        // Other vaults, for moving tenants: the receiving vault fetches from the one that holds the tenant, so each may reach
+        // the other's storage port, and nothing else.
+        foreach (var (address, port) in vault.PeerEndpoints)
+        {
+            rules.Add(["allow", "in", "from", address, "to", vault.ListenAddress, "port", vault.Port.ToString(CultureInfo.InvariantCulture), "proto", "tcp", "comment", "vault peer"]);
+            rules.Add(["allow", "out", "to", address, "port", port.ToString(CultureInfo.InvariantCulture), "proto", "tcp", "comment", "vault peer"]);
         }
         rules.Add(["--force", "enable"]);
         return rules;
@@ -489,8 +497,9 @@ public static class VaultSteps
             ["PORT"] = v.Port.ToString(CultureInfo.InvariantCulture),
             ["LISTEN_ADDRESS"] = v.ListenAddress,
             ["ALLOW_FROM"] = string.Join(", ", v.AllowFrom),
-            ["FIREWALL_SUMMARY"] = $"ufw: in only from the Vaulty hosts to port {v.Port}; out only DNS, DHCP, NTP, package mirrors (80, 443)" +
-                                   (a?.MailPort is { } mp and not (80 or 443) ? $" and mail ({mp})" : ""),
+            ["FIREWALL_SUMMARY"] = $"ufw: in only from the Vaulty hosts{(v.Peers.Count > 0 ? " and the peer vaults" : "")} to port {v.Port}; out only DNS, DHCP, NTP, package mirrors (80, 443)" +
+                                   (a?.MailPort is { } mp and not (80 or 443) ? $" and mail ({mp})" : "") +
+                                   (v.Peers.Count > 0 ? $" and the peer vaults ({string.Join(", ", v.Peers)})" : ""),
             ["TIME_SERVERS"] = string.Join(", ", v.TimeServers),
             ["ALARM_SUMMARY"] = alarm.Count == 0 ? "NONE (development only; this vault cannot warn anyone)" : string.Join("; ", alarm),
             ["SERVICE_STATE"] = service.Length == 0 ? "unknown" : service,

@@ -128,7 +128,7 @@ public sealed partial record InstallAnswers
             Vault = Get("vault.disks") is null && Get("vault.listen_address") is null ? null : new VaultAnswers(
                 List(Get("vault.disks")), Int("vault.group_width") ?? VaultAnswers.DefaultGroupWidth, Get("vault.listen_address") ?? "",
                 Int("vault.port") ?? VaultAnswers.DefaultPort, List(Get("vault.allow_from")), Get("vault.scrub") ?? "monthly",
-                Get("vault.time_servers") is { } servers ? List(servers) : VaultAnswers.DefaultTimeServers),
+                Get("vault.time_servers") is { } servers ? List(servers) : VaultAnswers.DefaultTimeServers) { Peers = List(Get("vault.peers")) },
             Alarms = new AlarmAnswers(Get("alarms.mail_to"), Get("alarms.mail_from"), Get("alarms.smtp_host"), Int("alarms.smtp_port") ?? 587,
                 Get("alarms.smtp_security") ?? "starttls", Get("alarms.smtp_username"), Get("alarms.smtp_password"), Get("alarms.webhook")) is { Any: true } alarms ? alarms : null,
         };
@@ -145,6 +145,22 @@ public sealed partial record InstallAnswers
 public sealed record VaultAnswers(IReadOnlyList<string> Disks, int GroupWidth, string ListenAddress, int Port, IReadOnlyList<string> AllowFrom, string Scrub,
     IReadOnlyList<string> TimeServers)
 {
+    /// <summary>
+    /// The other vaults this vault may move tenants to and from (address, or address:port when their port differs): the
+    /// firewall lets them in to the storage port and lets this vault out to theirs. Trusting one for moves takes more: an
+    /// operator confirms its fingerprint on this console.
+    /// </summary>
+    public IReadOnlyList<string> Peers { get; init; } = [];
+
+    /// <summary>The address and port of each peer.</summary>
+    public IEnumerable<(string Address, int Port)> PeerEndpoints => Peers.Select(p =>
+    {
+        var colon = p.LastIndexOf(':');
+        return colon > 0 && !p.Contains("::", StringComparison.Ordinal) && int.TryParse(p[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var port)
+            ? (p[..colon], port)
+            : (p, Port);
+    });
+
     public const int DefaultGroupWidth = 6;
     public const int DefaultPort = 8475;
     public const int HealthPort = 8476;
@@ -183,6 +199,12 @@ public sealed record VaultAnswers(IReadOnlyList<string> Disks, int GroupWidth, s
         {
             if (!IsAddressOrNetwork(source)) yield return $"vault.allow_from: {source} is not an address or network such as 10.20.0.5 or 10.20.0.0/28.";
             else if (source.EndsWith("/0", StringComparison.Ordinal)) yield return "vault.allow_from must name the Vaulty hosts, not every address.";
+        }
+        foreach (var (address, port) in PeerEndpoints)
+        {
+            if (!System.Net.IPAddress.TryParse(address, out var peer)) yield return $"vault.peers: {address} is not the address of another vault, such as 10.20.0.11.";
+            else if (peer.ToString() == ListenAddress) yield return "vault.peers names this vault itself.";
+            if (port is < 1 or > 65535) yield return $"vault.peers: {port} is not a port.";
         }
         if (Scrub is not ("monthly" or "weekly")) yield return "vault.scrub must be monthly or weekly.";
         if (TimeServers.Count < 3) yield return "vault.time_servers needs at least three independent time servers.";

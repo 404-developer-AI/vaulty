@@ -101,12 +101,22 @@ public sealed class GcSweepWorkflow
         // runs at night; the reclaimer itself also keeps to its window).
         await Workflow.ExecuteActivityAsync((GcActivities a) => a.CheckOrphansAsync(), ActivityPolicies.Maintenance(TimeSpan.FromHours(1)));
         await Workflow.ExecuteActivityAsync((GcActivities a) => a.ReclaimSpaceAsync(), ActivityPolicies.Maintenance(TimeSpan.FromHours(4)));
+        // After moves between vaults: remove the first vault's copy as far as that vault allows (it holds a receipt).
+        if (Workflow.Patched("vault-move-cleanup"))
+        {
+            await Workflow.ExecuteActivityAsync((GcActivities a) => a.CleanUpMovesAsync(), ActivityPolicies.External(TimeSpan.FromHours(6)));
+        }
         return new GcSummary(tenants.Count, refused, packs, bytes);
     }
 }
 
-public sealed class GcActivities(NpgsqlDataSource dataSource, GarbageCollector collector, SpaceReclaimer reclaimer, TimeProvider clock, ILogger<GcActivities> logger)
+public sealed class GcActivities(NpgsqlDataSource dataSource, GarbageCollector collector, SpaceReclaimer reclaimer, TimeProvider clock, ILogger<GcActivities> logger,
+    Vaulty.Infrastructure.Storage.VaultMoves moves)
 {
+    /// <summary>Removes, on the vaults tenants or protected objects moved away from, what those vaults now allow.</summary>
+    [Activity("GcVaultMoveCleanup")]
+    public Task<int> CleanUpMovesAsync() => moves.CleanUpAsync(ActivityExecutionContext.Current.CancellationToken);
+
     [Activity("GcTenants")]
     public Task<List<TenantTarget>> TenantsAsync() => VerificationActivities.AllTenantsAsync(dataSource, "t.purged_at IS NULL");
 

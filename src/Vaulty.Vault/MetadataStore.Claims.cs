@@ -208,15 +208,22 @@ public sealed partial class MetadataStore
         return locked ?? MarkDeleting(connection, transaction, key);
     }
 
-    /// <summary>Held: a hold on the key's tenant, or on a protected object that claims the key (even an ended claim).</summary>
+    /// <summary>
+    /// Held: a hold on the key's tenant, or on a protected object that claims the key (even an ended claim), or a move of the
+    /// tenant under way (to or from this vault: nothing of it goes while it is being copied or checked).
+    /// </summary>
     private const string HeldSql = """
         EXISTS (SELECT 1 FROM legal_holds h WHERE h.tenant = $tenant AND h.protected_object = '')
         OR EXISTS (SELECT 1 FROM claims c JOIN legal_holds h ON h.tenant = c.tenant AND h.protected_object = c.protected_object
                    WHERE c.key = $key)
+        OR EXISTS (SELECT 1 FROM moves m WHERE m.tenant = $tenant AND m.status IN ('copying', 'frozen', 'receipted'))
         """;
 
-    private const string TenantReleasedSql =
-        "EXISTS (SELECT 1 FROM releases r WHERE r.kind = 'tenant' AND r.status = 'applied' AND r.tenant = $tenant)";
+    /// <summary>The whole tenant may go: its release took effect, or it moved to another vault that gave a valid receipt.</summary>
+    private const string TenantReleasedSql = """
+        EXISTS (SELECT 1 FROM releases r WHERE r.kind = 'tenant' AND r.status = 'applied' AND r.tenant = $tenant)
+        OR EXISTS (SELECT 1 FROM tenants t WHERE t.tenant = $tenant AND t.state = 'moved')
+        """;
 
     private static DeleteDecision MarkDeleting(SqliteConnection connection, SqliteTransaction transaction, string key)
     {
@@ -267,9 +274,11 @@ public sealed partial class MetadataStore
               AND NOT EXISTS (SELECT 1 FROM legal_holds h WHERE h.tenant = substr(o.key, 9, 36) AND h.protected_object = '')
               AND NOT EXISTS (SELECT 1 FROM claims hc JOIN legal_holds h ON h.tenant = hc.tenant AND h.protected_object = hc.protected_object
                               WHERE hc.key = o.key)
+              AND NOT EXISTS (SELECT 1 FROM moves m WHERE m.tenant = substr(o.key, 9, 36) AND m.status IN ('copying', 'frozen', 'receipted'))
               AND ((c.until IS NOT NULL AND c.until <= $now)
                    OR (c.until IS NULL AND o.content = 1 AND o.created_ms <= $cutoff)
-                   OR EXISTS (SELECT 1 FROM releases r WHERE r.kind = 'tenant' AND r.status = 'applied' AND r.tenant = substr(o.key, 9, 36)))
+                   OR EXISTS (SELECT 1 FROM releases r WHERE r.kind = 'tenant' AND r.status = 'applied' AND r.tenant = substr(o.key, 9, 36))
+                   OR EXISTS (SELECT 1 FROM tenants t WHERE t.tenant = substr(o.key, 9, 36) AND t.state = 'moved'))
             ORDER BY o.key LIMIT $limit
             """;
         command.Parameters.AddWithValue("$prefix", prefix);

@@ -244,7 +244,7 @@ public sealed class BackupDataDeletionWorkflowTests(Vaulty.Integration.Tests.Tem
 
         var queue = $"gc-{Guid.NewGuid():N}";
         var activities = new Vaulty.Workflows.Retention.GcActivities(history.Gc, history.Collector(), new SpaceReclaimer(history.Gc, history.Clock), history.Clock,
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<Vaulty.Workflows.Retention.GcActivities>.Instance);
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<Vaulty.Workflows.Retention.GcActivities>.Instance, null!);
         using var worker = new Temporalio.Worker.TemporalWorker(fixture.Server.Client, new Temporalio.Worker.TemporalWorkerOptions(queue)
             .AddAllActivities(activities).AddWorkflow<Vaulty.Workflows.Retention.BackupDataDeletionWorkflow>());
         await worker.ExecuteAsync(async () =>

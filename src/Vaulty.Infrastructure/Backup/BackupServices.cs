@@ -39,6 +39,19 @@ public interface IBackupStorage
 
     /// <summary>Like <see cref="ReadStoreAsync"/>, for one tenant (see <see cref="TenantStoreAsync"/>).</summary>
     Task<IObjectStore> TenantReadStoreAsync(Guid tenantId, CancellationToken cancellationToken = default) => ReadStoreAsync(cancellationToken);
+
+    /// <summary>
+    /// The store a backup of one protected object writes to: with vaults, the vault of that object (it may have moved to
+    /// another vault than its tenant's). Otherwise the same as <see cref="TenantStoreAsync"/>.
+    /// </summary>
+    Task<IObjectStore> ObjectStoreAsync(Guid tenantId, Guid protectedObjectId, CancellationToken cancellationToken = default) =>
+        TenantStoreAsync(tenantId, cancellationToken);
+
+    /// <summary>
+    /// The vault of a protected object when that is not its tenant's own vault (its chunk index is kept per vault); null
+    /// when it lives with its tenant.
+    /// </summary>
+    Task<Guid?> SplitVaultAsync(Guid tenantId, Guid protectedObjectId, CancellationToken cancellationToken = default) => Task.FromResult<Guid?>(null);
 }
 
 /// <summary>
@@ -56,10 +69,23 @@ public sealed class VaultStores(StorageClientFactory factory, VaultPlacement pla
     /// The store of a tenant's vault as one vault role. <paramref name="place"/>: place a tenant no vault holds yet (workers
     /// only); otherwise such a tenant gets an empty store.
     /// </summary>
-    public async Task<IObjectStore> ForTenantAsync(Guid tenantId, string vaultRole, bool place, CancellationToken cancellationToken)
+    public async Task<IObjectStore> ForTenantAsync(Guid tenantId, string vaultRole, bool place, CancellationToken cancellationToken, Guid? protectedObjectId = null)
     {
-        var vault = await placement.VaultOfAsync(tenantId, place, cancellationToken).ConfigureAwait(false);
-        return vault is null ? EmptyTenantStore.Instance : await ForVaultAsync(vault, vaultRole, cancellationToken).ConfigureAwait(false);
+        var layout = await placement.LayoutAsync(tenantId, place, cancellationToken).ConfigureAwait(false);
+        if (layout is null) return EmptyTenantStore.Instance;
+        // A protected object that moved to another vault: its backups write there, and only there.
+        if (protectedObjectId is { } o && layout.Objects.TryGetValue(o, out var own)) return await ForVaultAsync(own, vaultRole, cancellationToken).ConfigureAwait(false);
+        if (!layout.Split) return await ForVaultAsync(layout.Vault, vaultRole, cancellationToken).ConfigureAwait(false);
+        var stores = new Dictionary<Guid, IObjectStore>();
+        foreach (var holder in layout.Holders) stores[holder.Id] = await ForVaultAsync(holder, vaultRole, cancellationToken).ConfigureAwait(false);
+        return new TenantVaultsStore(layout, stores);
+    }
+
+    /// <summary>The vault of a protected object when it is not its tenant's own; null when it lives with its tenant.</summary>
+    public async Task<Guid?> SplitVaultAsync(Guid tenantId, Guid protectedObjectId, CancellationToken cancellationToken)
+    {
+        var layout = await placement.LayoutAsync(tenantId, place: false, cancellationToken).ConfigureAwait(false);
+        return layout is not null && layout.Objects.TryGetValue(protectedObjectId, out var vault) ? vault.Id : null;
     }
 
     public async Task<IObjectStore> ForVaultAsync(VaultSettings vault, string vaultRole, CancellationToken cancellationToken)
@@ -100,6 +126,21 @@ public sealed class S3BackupStorage(StorageClientFactory factory, StorageRole ro
         var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false);
         if (settings is not { IsVault: true }) return await WorkerStoreAsync(cancellationToken).ConfigureAwait(false);
         return await Vaults().ForTenantAsync(tenantId, VaultSettings.RoleOf(role), place: role == StorageRole.Worker, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IObjectStore> ObjectStoreAsync(Guid tenantId, Guid protectedObjectId, CancellationToken cancellationToken = default)
+    {
+        var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false);
+        if (settings is not { IsVault: true }) return await WorkerStoreAsync(cancellationToken).ConfigureAwait(false);
+        return await Vaults().ForTenantAsync(tenantId, VaultSettings.RoleOf(role), place: role == StorageRole.Worker, cancellationToken, protectedObjectId)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<Guid?> SplitVaultAsync(Guid tenantId, Guid protectedObjectId, CancellationToken cancellationToken = default)
+    {
+        var settings = await factory.SettingsAsync(cancellationToken).ConfigureAwait(false);
+        if (settings is not { IsVault: true }) return null;
+        return await Vaults().SplitVaultAsync(tenantId, protectedObjectId, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IObjectStore> TenantReadStoreAsync(Guid tenantId, CancellationToken cancellationToken = default)

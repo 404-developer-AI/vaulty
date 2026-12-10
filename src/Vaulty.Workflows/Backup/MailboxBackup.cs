@@ -217,8 +217,9 @@ public sealed class MailboxActivities(NpgsqlDataSource dataSource, GraphServices
         {
             var repositoryKeys = await keys.GetAsync(input.Backup.OrganizationId, input.Backup.TenantId, ct);
             var policy = await PolicyResolver.ForObjectAsync(dataSource, input.Backup.OrganizationId, input.Backup.TenantId, input.Backup.ProtectedObjectId, ct);
-            var objectStore = await storage.TenantStoreAsync(input.Backup.TenantId, ct);
-            var writer = new RepositoryWriter(objectStore, repositoryKeys, new PostgresChunkIndex(dataSource, input.Backup.OrganizationId, input.Backup.TenantId),
+            var objectStore = await storage.ObjectStoreAsync(input.Backup.TenantId, input.Backup.ProtectedObjectId, ct);
+            var splitVault = await storage.SplitVaultAsync(input.Backup.TenantId, input.Backup.ProtectedObjectId, ct);
+            var writer = new RepositoryWriter(objectStore, repositoryKeys, new PostgresChunkIndex(dataSource, input.Backup.OrganizationId, input.Backup.TenantId, splitVault, write: true),
                 new RepositoryWriterOptions { LockUntil = policy.LockUntil(clock.GetUtcNow()), PackTargetSize = 16 * 1024 * 1024 });
             var metadata = await Exchange.MetadataAsync(graphContext, input.UserId, fetch.Select(f => (f.Id, f.Type)).ToList(), ct);
             var versions = new List<ItemVersion>();
@@ -326,8 +327,9 @@ public sealed class MailboxActivities(NpgsqlDataSource dataSource, GraphServices
         var backup = input.Backup;
         var repositoryKeys = await keys.GetAsync(backup.OrganizationId, backup.TenantId, context.CancellationToken);
         var policy = await PolicyResolver.ForObjectAsync(dataSource, backup.OrganizationId, backup.TenantId, backup.ProtectedObjectId, context.CancellationToken);
-        var objectStore = await storage.TenantStoreAsync(backup.TenantId, context.CancellationToken);
-        var index = new PostgresChunkIndex(dataSource, backup.OrganizationId, backup.TenantId);
+        var objectStore = await storage.ObjectStoreAsync(backup.TenantId, backup.ProtectedObjectId, context.CancellationToken);
+        var index = new PostgresChunkIndex(dataSource, backup.OrganizationId, backup.TenantId,
+            await storage.SplitVaultAsync(backup.TenantId, backup.ProtectedObjectId, context.CancellationToken), write: true);
         var writer = new RepositoryWriter(objectStore, repositoryKeys, index, new RepositoryWriterOptions { LockUntil = policy.LockUntil(clock.GetUtcNow()) });
         var reader = new RepositoryReader(objectStore, repositoryKeys, index);
         // Sealing manifests and writing the snapshot reports no progress of its own; keep the activity alive meanwhile.

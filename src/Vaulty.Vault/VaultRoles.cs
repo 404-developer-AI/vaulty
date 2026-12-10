@@ -17,6 +17,12 @@ public enum VaultRole
 
     /// <summary>The recovery tool: read only, without the database.</summary>
     Recover,
+
+    /// <summary>
+    /// Another vault, confirmed as a peer on this vault's console (never by Vaulty and never through pairing). It may only
+    /// fetch what a move to it covers, ask this vault to hold writes for that move, and deliver its receipt.
+    /// </summary>
+    Peer,
 }
 
 /// <summary>Everything a client can ask a vault. Not every operation exists yet; the table below is complete.</summary>
@@ -45,6 +51,15 @@ public enum VaultOperation
     /// and a tenant that left the vault is never admitted again.
     /// </summary>
     AdmitTenant,
+
+    /// <summary>Record another vault as a proposed peer. Only the console can confirm it.</summary>
+    ProposePeer,
+
+    /// <summary>Start, receive or cancel a move of a tenant or protected object between this vault and a confirmed peer.</summary>
+    Move,
+
+    /// <summary>A peer fetches what a move to it covers, holds the source's writes for it and delivers its receipt.</summary>
+    MovePeer,
 }
 
 /// <summary>The fixed permission table of a vault. It is code, not configuration: nobody can widen it at run time.</summary>
@@ -59,8 +74,13 @@ public static class VaultPermissions
         ],
         [VaultRole.Reader] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List, VaultOperation.Status],
         [VaultRole.Gc] = [VaultOperation.List, VaultOperation.Delete, VaultOperation.Shred],
-        [VaultRole.Admin] = [VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold, VaultOperation.AdmitTenant],
+        [VaultRole.Admin] =
+        [
+            VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold, VaultOperation.AdmitTenant,
+            VaultOperation.ProposePeer, VaultOperation.Move,
+        ],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
+        [VaultRole.Peer] = [VaultOperation.MovePeer],
     };
 
     public static bool Allows(VaultRole role, VaultOperation operation) =>
@@ -68,6 +88,7 @@ public static class VaultPermissions
 
     public static string Name(VaultRole role) => role.ToString().ToLowerInvariant();
 
+    /// <summary>A role a client certificate can hold. Peers are never clients: they come from the console's peer list.</summary>
     public static bool TryParse(string? value, out VaultRole role) =>
-        Enum.TryParse(value, ignoreCase: true, out role) && Enum.IsDefined(role);
+        Enum.TryParse(value, ignoreCase: true, out role) && Enum.IsDefined(role) && role != VaultRole.Peer;
 }

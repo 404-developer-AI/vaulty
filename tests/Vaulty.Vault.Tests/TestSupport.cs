@@ -27,6 +27,7 @@ public sealed class TempVaultDirs : IDisposable
         MaxObjectBytes = 8 * 1024 * 1024,
         // Tests drive the monitor themselves and never ask real time servers.
         MonitorInterval = TimeSpan.FromHours(12),
+        MoveInterval = TimeSpan.FromHours(12),
         TimeServers = [],
     };
 

@@ -476,9 +476,10 @@ public static class CliApp
             await VaultSnapshots.RunAsync(shell, DateTimeOffset.UtcNow, output, ct).ConfigureAwait(false);
             return 0;
         }
-        if (command is not ("pair" or "events" or "releases" or "clock" or "release-wait" or "clients" or "version"))
+        if (command is not ("pair" or "events" or "releases" or "clock" or "release-wait" or "clients" or "identity" or "peers" or "moves" or "version"))
         {
-            throw new InstallException("Use: vaulty vault pair | events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ... | snapshot");
+            throw new InstallException(
+                "Use: vaulty vault pair | events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ... | identity | peers [confirm|remove <fingerprint>] | moves | snapshot");
         }
         if (!shell.FileExists(VaultPaths.Config)) throw new InstallException("This host is not a vault.");
         await output.WriteLineAsync(await VaultSteps.AsServiceAsync(shell, args, ct).ConfigureAwait(false)).ConfigureAwait(false);

@@ -200,13 +200,15 @@ public static class RecoverCommand
     }
 
     /// <summary>
-    /// Asks every vault whether it holds the tenant, and returns the store of the one that does. Refuses when none does
-    /// (naming the vaults that could not be asked) or when several do.
+    /// Asks every vault whether it holds the tenant, and returns the store to read it from: the vault that holds all of it,
+    /// together with the vaults that hold protected objects of it that moved there (a split tenant). Refuses when no vault
+    /// holds it as a whole (naming the vaults that could not be asked) or when several do.
     /// </summary>
     internal static async Task<IObjectStore> FindTenantVaultAsync(IReadOnlyList<(string Name, Vaulty.Vault.VaultConnection Connection)> vaults, Guid tenantId,
         TextWriter output, CancellationToken cancellationToken)
     {
         var holders = new List<(string Name, Vaulty.Vault.VaultConnection Connection)>();
+        var parts = new List<(string Name, Vaulty.Vault.VaultConnection Connection)>();
         var failed = new List<string>();
         foreach (var (name, connection) in vaults)
         {
@@ -214,9 +216,17 @@ public static class RecoverCommand
             {
                 using var http = connection.CreateHttpClient(TimeSpan.FromSeconds(30));
                 var tenant = await new Vaulty.Vault.VaultApi(http).TenantAsync(tenantId, cancellationToken).ConfigureAwait(false);
-                await output.WriteLineAsync($"Vault {name}: {(tenant is null ? "does not hold the tenant" : tenant.State == "admitted"
-                    ? $"holds the tenant ({tenant.Objects} objects)" : "the tenant left this vault (shredded)")}").ConfigureAwait(false);
-                if (tenant is { State: "admitted" }) holders.Add((name, connection));
+                await output.WriteLineAsync($"Vault {name}: {tenant switch
+                {
+                    null => "does not hold the tenant",
+                    { State: "admitted", Partial: true } => $"holds {tenant.ProtectedObjects?.Count ?? 0} protected object(s) of the tenant that moved there ({tenant.Objects} objects)",
+                    { State: "admitted" } => $"holds the tenant ({tenant.Objects} objects)",
+                    { State: "moved" } => "the tenant moved to another vault",
+                    { State: "receiving" } => "is receiving the tenant from another vault (not complete yet)",
+                    _ => "the tenant left this vault (shredded)",
+                }}").ConfigureAwait(false);
+                if (tenant is { State: "admitted", Partial: false }) holders.Add((name, connection));
+                else if (tenant is { State: "admitted", Partial: true }) parts.Add((name, connection));
             }
             catch (Exception ex) when (ex is HttpRequestException or ObjectStoreException or TaskCanceledException)
             {
@@ -232,11 +242,72 @@ public static class RecoverCommand
                 ? $"No vault that answered holds tenant {tenantId}; these could not be asked: {string.Join(", ", failed)}."
                 : $"None of the {vaults.Count} vault(s) holds tenant {tenantId}.");
         }
-        var (holderName, holder) = holders[0];
-        await output.WriteLineAsync($"Reading tenant {tenantId} from vault {holderName}.").ConfigureAwait(false);
-        // The store gets its own copy of the certificate: the caller disposes the ones it read.
-        var copy = Vaulty.Vault.VaultClientCertificates.Import(Vaulty.Vault.VaultClientCertificates.Export(holder.ClientCertificate));
-        return new Vaulty.Vault.VaultObjectStore(holder with { ClientCertificate = copy });
+        if (parts.Count > 0 && failed.Count > 0)
+        {
+            await output.WriteLineAsync($"Warning: vault(s) {string.Join(", ", failed)} could not be asked; protected objects that moved there are not read.")
+                .ConfigureAwait(false);
+        }
+        var stores = new List<IObjectStore>();
+        foreach (var (name, connection) in holders.Concat(parts))
+        {
+            await output.WriteLineAsync($"Reading tenant {tenantId} from vault {name}.").ConfigureAwait(false);
+            // The store gets its own copy of the certificate: the caller disposes the ones it read.
+            var copy = Vaulty.Vault.VaultClientCertificates.Import(Vaulty.Vault.VaultClientCertificates.Export(connection.ClientCertificate));
+            stores.Add(new Vaulty.Vault.VaultObjectStore(connection with { ClientCertificate = copy }));
+        }
+        return stores.Count == 1 ? stores[0] : new ReadAcrossStore(stores);
+    }
+}
+
+/// <summary>
+/// Reads a tenant split over several vaults: an object comes from the first vault that holds it, listings merge every
+/// vault. The recovery tool only reads; writing or removing through it is refused.
+/// </summary>
+public sealed class ReadAcrossStore(IReadOnlyList<IObjectStore> stores) : IObjectStore, IDisposable
+{
+    public Task<ObjectInfo> PutAsync(string key, Stream content, ObjectPutOptions options, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("The recovery tool does not write to the vaults.");
+
+    public async Task<Stream> GetAsync(string key, ByteRange? range = null, CancellationToken cancellationToken = default)
+    {
+        foreach (var store in stores)
+        {
+            try
+            {
+                return await store.GetAsync(key, range, cancellationToken).ConfigureAwait(false);
+            }
+            catch (ObjectNotFoundException)
+            {
+            }
+        }
+        throw new ObjectNotFoundException(key);
+    }
+
+    public async Task<ObjectInfo?> HeadAsync(string key, CancellationToken cancellationToken = default)
+    {
+        foreach (var store in stores)
+        {
+            if (await store.HeadAsync(key, cancellationToken).ConfigureAwait(false) is { } info) return info;
+        }
+        return null;
+    }
+
+    public async IAsyncEnumerable<ObjectInfo> ListAsync(string prefix, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var merged = new SortedDictionary<string, ObjectInfo>(StringComparer.Ordinal);
+        foreach (var store in stores)
+        {
+            await foreach (var info in store.ListAsync(prefix, cancellationToken).ConfigureAwait(false)) merged.TryAdd(info.Key, info);
+        }
+        foreach (var info in merged.Values) yield return info;
+    }
+
+    public Task DeleteAsync(string key, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("The recovery tool does not remove anything from the vaults.");
+
+    public void Dispose()
+    {
+        foreach (var store in stores.OfType<IDisposable>()) store.Dispose();
     }
 }
 

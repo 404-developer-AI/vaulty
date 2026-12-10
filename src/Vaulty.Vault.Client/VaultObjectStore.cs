@@ -229,8 +229,16 @@ public sealed class VaultObjectStore : IObjectStore, IRetentionClaims, IDisposab
                 }
                 if (response.StatusCode == HttpStatusCode.MisdirectedRequest)
                 {
+                    var error = await ErrorOfAsync(response, cancellationToken).ConfigureAwait(false);
                     response.Dispose();
-                    throw VaultTenantUnknownException.For(key, operation);
+                    throw VaultTenantUnknownException.For(key, operation, error);
+                }
+                if (response.StatusCode == HttpStatusCode.Conflict && response.Headers.RetryAfter is not null
+                    && await ErrorOfAsync(response, cancellationToken).ConfigureAwait(false) == VaultTenantMovingException.Error)
+                {
+                    response.Dispose();
+                    throw new VaultTenantMovingException(VaultTenantUnknownException.TenantIn(key),
+                        $"The vault cannot take {operation} on '{key}' now: a move of this tenant to another vault waits for its receipt. Try again shortly.");
                 }
                 return response;
             }
@@ -249,6 +257,24 @@ public sealed class VaultObjectStore : IObjectStore, IRetentionClaims, IDisposab
                 if (attempt >= _maxAttempts) throw new ObjectStoreException($"The vault did not answer {operation} on '{key}' in time.", ex);
                 await _delay(Backoff(attempt), cancellationToken).ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>The error code in a refusal's JSON body (unknown-tenant, tenant-moved, object-moved, tenant-moving), or null.</summary>
+    private static async Task<string?> ErrorOfAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.Content.Headers.ContentType?.MediaType != "application/json") return null;
+        try
+        {
+            await response.Content.LoadIntoBufferAsync(cancellationToken).ConfigureAwait(false);
+            using var doc = await System.Text.Json.JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                   && doc.RootElement.TryGetProperty("error", out var e) && e.ValueKind == System.Text.Json.JsonValueKind.String ? e.GetString() : null;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
         }
     }
 
@@ -297,15 +323,25 @@ public sealed class VaultObjectStore : IObjectStore, IRetentionClaims, IDisposab
 /// The vault does not hold the tenant the request was for (it answered 421) and refused it, with an alarm on its own
 /// channel. Vaulty's placement list named the wrong vault: nothing was written, read or removed.
 /// </summary>
-public sealed class VaultTenantUnknownException(Guid? tenantId, string message) : ObjectStoreException(message)
+public sealed class VaultTenantUnknownException(Guid? tenantId, string message, string? error = null) : ObjectStoreException(message)
 {
     public Guid? TenantId { get; } = tenantId;
 
-    public static VaultTenantUnknownException For(string keyOrPath, string operation)
+    /// <summary>The vault's reason: unknown-tenant, tenant-left, tenant-moved (it moved to another vault) or object-moved.</summary>
+    public string Error { get; } = error ?? "unknown-tenant";
+
+    /// <summary>The tenant, or the protected object, moved to another vault with a receipt: Vaulty follows it, nothing is wrong.</summary>
+    public bool Moved => Error is "tenant-moved" or "object-moved";
+
+    public static VaultTenantUnknownException For(string keyOrPath, string operation, string? error = null)
     {
         var tenant = TenantIn(keyOrPath);
-        return new VaultTenantUnknownException(tenant,
-            $"The vault refused {operation}: it does not hold tenant {tenant?.ToString() ?? "(unknown)"}. The placement of this tenant in Vaulty does not match the vaults.");
+        return new VaultTenantUnknownException(tenant, error switch
+        {
+            "tenant-moved" => $"The vault refused {operation}: tenant {tenant} moved to another vault.",
+            "object-moved" => $"The vault refused {operation}: this protected object of tenant {tenant} moved to another vault.",
+            _ => $"The vault refused {operation}: it does not hold tenant {tenant?.ToString() ?? "(unknown)"}. The placement of this tenant in Vaulty does not match the vaults.",
+        }, error);
     }
 
     /// <summary>The tenant id in a key or API path (the segment after "tenants/").</summary>
@@ -318,4 +354,15 @@ public sealed class VaultTenantUnknownException(Guid? tenantId, string message) 
         var end = rest.IndexOf('/');
         return Guid.TryParse(end < 0 ? rest : rest[..end], out var tenant) ? tenant : null;
     }
+}
+
+/// <summary>
+/// A move of the tenant to another vault waits for its receipt; the vault takes no writes for it meanwhile (409 with
+/// Retry-After). Transient: the same call succeeds shortly on this vault or, after the move, on the other.
+/// </summary>
+public sealed class VaultTenantMovingException(Guid? tenantId, string message) : ObjectStoreException(message)
+{
+    public const string Error = "tenant-moving";
+
+    public Guid? TenantId { get; } = tenantId;
 }

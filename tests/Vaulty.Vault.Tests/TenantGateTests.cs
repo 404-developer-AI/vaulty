@@ -117,7 +117,7 @@ public sealed class TenantGateTests
         {
             connection.Open();
             using var command = connection.CreateCommand();
-            command.CommandText = "DROP TABLE tenants; PRAGMA user_version = 2;";
+            command.CommandText = "DROP TABLE tenants; DROP TABLE peers; DROP TABLE moves; PRAGMA user_version = 2;";
             command.ExecuteNonQuery();
         }
 
@@ -127,5 +127,10 @@ public sealed class TenantGateTests
         Assert.All(tenants, t => Assert.Equal((VaultTenantState.Admitted, "existing data"), (t.State, t.AdmittedBy)));
         Assert.True(upgraded.KnowsTenant(a));
         Assert.False(upgraded.KnowsTenant(Guid.NewGuid()));
+        // Version 4 on top: every tenant holds the whole of itself, no peers, no moves.
+        Assert.All(tenants, t => Assert.False(t.Partial));
+        Assert.Empty(upgraded.ListPeers());
+        Assert.Empty(upgraded.ListMoves());
+        Assert.True(upgraded.HoldsObject(a, Guid.NewGuid()));
     }
 }

@@ -36,6 +36,7 @@ internal sealed class LocalVault : IAsyncDisposable
     public VaultOptions Options { get; }
     public X509Certificate2 Certificate { get; }
     public MetadataStore Metadata => _app.Services.GetRequiredService<MetadataStore>();
+    public T Service<T>() where T : notnull => _app.Services.GetRequiredService<T>();
     public string Address => $"127.0.0.1:{Options.Port}";
     public string Thumbprint => CertificateThumbprint.Of(Certificate);
 
@@ -56,6 +57,8 @@ internal sealed class LocalVault : IAsyncDisposable
             HealthPort = 0,
             ServerName = "localhost",
             MonitorInterval = TimeSpan.FromHours(12),
+            // Moves are stepped by the tests themselves.
+            MoveInterval = TimeSpan.FromHours(12),
             TimeServers = [],
         };
         var certificate = ServerCertificate.LoadOrCreate(Path.Combine(options.StateDirectory, "server.pfx"), options.ServerName, TimeProvider.System);

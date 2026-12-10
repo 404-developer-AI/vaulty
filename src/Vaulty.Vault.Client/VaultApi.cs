@@ -109,6 +109,101 @@ public sealed class VaultApi(HttpClient http)
                ?? throw new ObjectStoreException("The vault sent an empty answer.");
     }
 
+    /// <summary>This vault's identity for other vaults: its server and peer certificates and the fingerprint (reader role).</summary>
+    public async Task<VaultIdentityDto> IdentityAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await http.GetAsync("v1/identity", cancellationToken).ConfigureAwait(false);
+        Ensure(response, "identity");
+        return await response.Content.ReadFromJsonAsync<VaultIdentityDto>(cancellationToken).ConfigureAwait(false)
+               ?? throw new ObjectStoreException("The vault sent an empty identity.");
+    }
+
+    /// <summary>The other vaults this vault knows as peers, proposed or confirmed (reader role).</summary>
+    public async Task<IReadOnlyList<PeerDto>> PeersAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await http.GetAsync("v1/peers", cancellationToken).ConfigureAwait(false);
+        Ensure(response, "peers");
+        return await response.Content.ReadFromJsonAsync<List<PeerDto>>(cancellationToken).ConfigureAwait(false) ?? [];
+    }
+
+    /// <summary>
+    /// Proposes another vault as a peer (admin role). The vault trusts it for nothing until an operator confirms the
+    /// fingerprint on its console.
+    /// </summary>
+    public async Task<PeerDto> ProposePeerAsync(PeerProposalDto proposal, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.PostAsJsonAsync("v1/peers", proposal, cancellationToken).ConfigureAwait(false);
+        Ensure(response, "propose peer");
+        return await response.Content.ReadFromJsonAsync<PeerDto>(cancellationToken).ConfigureAwait(false)
+               ?? throw new ObjectStoreException("The vault sent an empty answer.");
+    }
+
+    /// <summary>Every move to or from this vault (reader role).</summary>
+    public async Task<IReadOnlyList<MoveDto>> MovesAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await http.GetAsync("v1/moves", cancellationToken).ConfigureAwait(false);
+        Ensure(response, "moves");
+        return await response.Content.ReadFromJsonAsync<List<MoveDto>>(cancellationToken).ConfigureAwait(false) ?? [];
+    }
+
+    /// <summary>One move; null when this vault does not know it (reader role).</summary>
+    public async Task<MoveDto?> MoveAsync(string id, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.GetAsync($"v1/moves/{Uri.EscapeDataString(id)}", cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        Ensure(response, "move");
+        return await response.Content.ReadFromJsonAsync<MoveDto>(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Starts a move of a tenant or one protected object away from this vault (admin role). Throws <see cref="VaultMoveRefusedException"/>.</summary>
+    public Task<MoveDto> StartMoveAsync(StartMoveRequest request, CancellationToken cancellationToken = default) =>
+        MoveCallAsync(() => http.PostAsJsonAsync("v1/moves", request, cancellationToken), "start move", cancellationToken);
+
+    /// <summary>Has this vault receive a move another vault started (admin role). Throws <see cref="VaultMoveRefusedException"/>.</summary>
+    public Task<MoveDto> ReceiveMoveAsync(ReceiveMoveRequest request, CancellationToken cancellationToken = default) =>
+        MoveCallAsync(() => http.PostAsJsonAsync("v1/moves/incoming", request, cancellationToken), "receive move", cancellationToken);
+
+    /// <summary>Cancels a move while that is still allowed (admin role); null when this vault does not know it.</summary>
+    public async Task<MoveDto?> CancelMoveAsync(string id, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.DeleteAsync($"v1/moves/{Uri.EscapeDataString(id)}", cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        if (response.StatusCode == HttpStatusCode.Conflict) throw await RefusalAsync(response, cancellationToken).ConfigureAwait(false);
+        Ensure(response, "cancel move");
+        return await response.Content.ReadFromJsonAsync<MoveDto>(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>After a completed move away: one page of what garbage collection may remove of it here (gc role).</summary>
+    public async Task<DeletableDto> MoveDeletableAsync(string id, string? after, int limit = 1000, CancellationToken cancellationToken = default)
+    {
+        var path = $"v1/moves/{Uri.EscapeDataString(id)}/deletable?limit={limit}{(after is null ? "" : $"&after={Uri.EscapeDataString(after)}")}";
+        using var response = await http.GetAsync(path, cancellationToken).ConfigureAwait(false);
+        Ensure(response, "move deletable");
+        return await response.Content.ReadFromJsonAsync<DeletableDto>(cancellationToken).ConfigureAwait(false) ?? new DeletableDto([], null);
+    }
+
+    private static async Task<MoveDto> MoveCallAsync(Func<Task<HttpResponseMessage>> send, string operation, CancellationToken cancellationToken)
+    {
+        using var response = await send().ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Conflict) throw await RefusalAsync(response, cancellationToken).ConfigureAwait(false);
+        Ensure(response, operation);
+        return await response.Content.ReadFromJsonAsync<MoveDto>(cancellationToken).ConfigureAwait(false)
+               ?? throw new ObjectStoreException("The vault sent an empty move.");
+    }
+
+    private static async Task<VaultMoveRefusedException> RefusalAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        MoveRefusalDto? refusal = null;
+        try
+        {
+            refusal = await response.Content.ReadFromJsonAsync<MoveRefusalDto>(cancellationToken).ConfigureAwait(false);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+        }
+        return new VaultMoveRefusedException(refusal?.Error ?? "refused", refusal?.Message ?? "The vault refused.");
+    }
+
     /// <summary>
     /// What one role can do, without leaving anything behind on the vault: each probe either succeeds or is refused for a
     /// reason other than permission (a missing object, a missing release). Returns (check, passed, detail).
@@ -183,10 +278,32 @@ public sealed class VaultApi(HttpClient http)
         return results;
     }
 
+    /// <summary>The error code of a refusal; the bodies of these calls are buffered already, so reading them does not block.</summary>
+    private static string? ErrorOf(HttpResponseMessage response)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object && doc.RootElement.TryGetProperty("error", out var e)
+                   && e.ValueKind == System.Text.Json.JsonValueKind.String ? e.GetString() : null;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
+    }
+
     internal static void Ensure(HttpResponseMessage response, string operation)
     {
         if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized) throw new ObjectStoreAccessDeniedException("", operation);
-        if (response.StatusCode == HttpStatusCode.MisdirectedRequest) throw VaultTenantUnknownException.For(response.RequestMessage?.RequestUri?.AbsolutePath ?? "", operation);
+        if (response.StatusCode == HttpStatusCode.MisdirectedRequest)
+        {
+            throw VaultTenantUnknownException.For(response.RequestMessage?.RequestUri?.AbsolutePath ?? "", operation, ErrorOf(response));
+        }
+        if (response.StatusCode == HttpStatusCode.Conflict && response.Headers.RetryAfter is not null && ErrorOf(response) == VaultTenantMovingException.Error)
+        {
+            throw new VaultTenantMovingException(null, $"The vault cannot take {operation} now: a move of this tenant waits for its receipt. Try again shortly.");
+        }
         if (!response.IsSuccessStatusCode) throw new ObjectStoreException($"The vault answered {(int)response.StatusCode} to {operation}.");
     }
 }
@@ -196,3 +313,9 @@ public sealed class VaultTenantLeftException(string message) : ObjectStoreExcept
 
 /// <summary>A legal hold on the vault covers the release that was asked for.</summary>
 public sealed class VaultLegalHoldException(string message) : ObjectStoreException(message);
+
+/// <summary>The vault refused to start, receive or cancel a move; <see cref="Error"/> is its reason code.</summary>
+public sealed class VaultMoveRefusedException(string error, string message) : ObjectStoreException(message)
+{
+    public string Error { get; } = error;
+}

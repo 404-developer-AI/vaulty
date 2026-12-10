@@ -273,3 +273,10 @@ public sealed class VaultPlacementMigration : SqlMigration
 {
     protected override string ScriptName => "0025_vault_placement";
 }
+
+[DbContext(typeof(VaultyDbContext))]
+[Migration("20261111000026_VaultMoves")]
+public sealed class VaultMovesMigration : SqlMigration
+{
+    protected override string ScriptName => "0026_vault_moves";
+}

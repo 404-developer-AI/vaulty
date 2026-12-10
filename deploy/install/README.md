@@ -137,11 +137,29 @@ What the installer sets up:
   helper as a unit only the storage service may start;
 - snapshots of the pool every hour (kept 48 hours) and every day (kept 30 days), and a scrub every week or month; a
   snapshot that disappears, a scrub that finds damage and a sign-in on the console raise an alarm;
-- a firewall that lets in only the storage port from `allow_from`, time from several NTP sources, SSH off.
+- a firewall that lets in only the storage port from `allow_from` (and from the vaults under `peers`), time from
+  several NTP sources, SSH off.
 
 At the end the console shows a pairing code; enter it in the Vaulty portal to pair the vault. A new code is made on the
 console with `vaulty vault pair`. Maintenance happens on the console only: `vaulty status`, `vaulty doctor`,
 `vaulty update` (with automatic rollback) and `vaulty vault events | releases | clock | release-wait | clients`.
+
+### Moving tenants between vaults
+
+With more than one vault, a tenant (or one protected object of it) can move from one vault to another (Settings >
+Storage > Moves). The vaults copy between themselves, so each must be able to reach the other: name the other vaults
+under `peers` in each vault's answers file (the firewall then lets each in to the other's storage port). Vaulty
+proposes the vaults to each other, but a vault trusts another one only after an operator confirmed its fingerprint on
+its own console:
+
+```
+vaulty vault identity                      # on vault 2: shows its fingerprint
+vaulty vault peers                         # on vault 1: the proposed peers and their fingerprints
+vaulty vault peers confirm <fingerprint>   # on vault 1, only when it matches what vault 2's console shows
+```
+
+Do the same the other way round. `vaulty vault moves` shows the moves of a vault; `vaulty vault peers remove
+<fingerprint>` withdraws the trust (a move under way then stops without moving anything).
 `vaulty uninstall --purge` removes the software and exports the pool; it never destroys backup data.
 
 ## CLI
@@ -155,7 +173,7 @@ vaulty master-key restore
 vaulty db backup-now | verify | restore --target-time <ts>
 vaulty logs [unit] [--since <ts>]
 vaulty uninstall [--purge --confirm <hostname>]
-vaulty vault pair | events [n] | releases | clock | release-wait | clients | snapshot     (on a vault)
+vaulty vault pair | events [n] | releases | clock | release-wait | clients | identity | peers | moves | snapshot   (on a vault)
 ```
 
 Every installation step is idempotent; after a failure, fix the cause and run `vaulty install --resume`. An update

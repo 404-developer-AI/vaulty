@@ -52,6 +52,12 @@ internal sealed class History : IAsyncDisposable
     /// <summary>Where backups are written and read: <see cref="Store"/> unless another store was given.</summary>
     public IObjectStore Repository { get; }
 
+    /// <summary>
+    /// Backups write through the store and index of their protected object as the workers do (<see cref="IBackupStorage.ObjectStoreAsync"/>),
+    /// for a tenant split over several vaults.
+    /// </summary>
+    public bool RouteByObject { get; init; }
+
     public FakeTimeProvider Clock { get; }
     public InMemoryObjectStore Store { get; }
     public NpgsqlDataSource Worker { get; }
@@ -115,7 +121,9 @@ internal sealed class History : IAsyncDisposable
         await store.PrepareSnapshotAsync(target);
         var policy = new EffectivePolicy(360, retentionDays, new HashSet<string>(), false);
         var lockUntil = policy.LockUntil(Clock.GetUtcNow());
-        var writer = new RepositoryWriter(Repository, keys, new PostgresChunkIndex(Worker, Org, Tenant), new RepositoryWriterOptions { LockUntil = lockUntil });
+        var repository = RouteByObject ? await Storage.ObjectStoreAsync(Tenant, objectId) : Repository;
+        var index = new PostgresChunkIndex(Worker, Org, Tenant, RouteByObject ? await Storage.SplitVaultAsync(Tenant, objectId) : null, write: true);
+        var writer = new RepositoryWriter(repository, keys, index, new RepositoryWriterOptions { LockUntil = lockUntil });
         var items = _items[objectId];
         var changed = new List<string>();
         var removed = new List<string>();
@@ -145,7 +153,7 @@ internal sealed class History : IAsyncDisposable
         await store.StageVersionsAsync(target, keys, versions);
         await store.StageRemovalsAsync(target, removed);
         if (!commit) return snapshotId;
-        var reader = new RepositoryReader(Repository, keys, new PostgresChunkIndex(Worker, Org, Tenant));
+        var reader = new RepositoryReader(repository, keys, index);
         await store.CommitAsync(target, keys, writer, reader, [], lockUntil, TimeSpan.FromDays(3));
         return snapshotId;
     }

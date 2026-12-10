@@ -132,6 +132,7 @@ public static class VaultyWebSetup
         services.AddSingleton<Storage.StorageClientFactory>();
         services.AddSingleton<Storage.VaultPlacement>();
         services.AddSingleton<Backup.VaultStores>();
+        services.AddSingleton<Storage.VaultMoves>();
         services.AddSingleton<Tenants.DedicatedAppCredentialProvider>();
         services.AddSingleton<Graph.Auth.IGraphTokenProvider>(sp =>
             new Graph.Auth.MsalGraphTokenProvider(sp.GetRequiredService<Tenants.DedicatedAppCredentialProvider>()));

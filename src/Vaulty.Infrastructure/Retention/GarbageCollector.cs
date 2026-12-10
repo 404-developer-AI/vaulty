@@ -351,12 +351,12 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         // Deleting on request needs the backups stopped and no legal hold; a hold placed after the request wins.
         // On a vault a requested deletion also waits for the vault: its release must have taken effect, or the object's
         // retention must have ended (then its claims on the vault have ended too).
-        bool VaultAllows(long? releaseId, DateTime? lockedUntil) =>
-            vaultReleases is null || releaseId is null || vaultReleases.Any(r => r.Id == releaseId && r.Status == "applied")
+        bool VaultAllows(Guid objectId, long? releaseId, DateTime? lockedUntil) =>
+            vaultReleases is null || releaseId is null || vaultReleases.Any(r => r.Id == releaseId && r.ProtectedObjectId == objectId && r.Status == "applied")
             || lockedUntil is null || new DateTimeOffset(DateTime.SpecifyKind(lockedUntil.Value, DateTimeKind.Utc)) <= now;
         var purgedObjects = releasedTenant
             ? objects.Select(o => o.Id).ToHashSet()
-            : objects.Where(o => o.DeletionDue && o.State != "active" && !o.LegalHold && !tenant.LegalHold && VaultAllows(o.ReleaseId, o.LockedUntil))
+            : objects.Where(o => o.DeletionDue && o.State != "active" && !o.LegalHold && !tenant.LegalHold && VaultAllows(o.Id, o.ReleaseId, o.LockedUntil))
                 .Select(o => o.Id).ToHashSet();
         foreach (var o in objects)
         {
@@ -382,7 +382,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
         }
 
         // Live packs: every pack holding a chunk of an item version that a live snapshot contains (content or preview), and
-        // every pack written by a backup that is still within its grace period.
+        // every pack written by a backup that is still within its grace period. A split tenant's other vaults count too.
         var livePacks = (await session.Connection.QueryAsync<Guid>(new CommandDefinition(
             """
             WITH bounds AS (SELECT * FROM unnest(@objects, @limits) AS b(object_id, live_from)),
@@ -400,6 +400,8 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             ),
             ids AS (SELECT DISTINCT substring(v.chunks FROM g * 32 + 1 FOR 32) AS chunk FROM versions v, generate_series(0, length(v.chunks) / 32 - 1) g)
             SELECT DISTINCT c.pack_id FROM ids JOIN vaulty.chunk_index c ON c.tenant_id = @tenantId AND c.chunk_hash = ids.chunk
+            UNION
+            SELECT DISTINCT v.pack_id FROM ids JOIN vaulty.vault_chunk_index v ON v.tenant_id = @tenantId AND v.chunk_hash = ids.chunk
             """, new { tenantId, objects = liveFrom.Keys.ToArray(), limits = liveFrom.Values.ToArray(), grace = now - _options.FailedBackupGrace,
                 purged = purgedObjects.ToArray() },
             session.Transaction, commandTimeout: 600, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToHashSet();

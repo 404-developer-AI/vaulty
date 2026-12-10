@@ -283,8 +283,8 @@ button.vy-stat { cursor: pointer; width: 100%; }
 .vy-card p { margin: 0 0 16px; }
 .vy-field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
 .vy-field label { font-weight: 500; font-size: 0.8125rem; }
-.vy-field input { font: inherit; padding: 10px 12px; border: 1px solid var(--vy-border-strong); border-radius: var(--vy-radius); background: #fff; }
-.vy-field input:focus { outline: 2px solid var(--vy-primary-tint-strong); border-color: var(--vy-primary); }
+.vy-field input, .vy-field select { font: inherit; padding: 10px 12px; border: 1px solid var(--vy-border-strong); border-radius: var(--vy-radius); background: #fff; }
+.vy-field input:focus, .vy-field select:focus { outline: 2px solid var(--vy-primary-tint-strong); border-color: var(--vy-primary); }
 .vy-button { font: inherit; font-weight: 600; border: 0; border-radius: var(--vy-radius); padding: 10px 16px; cursor: pointer; background: var(--vy-primary); color: #fff; width: 100%; }
 .vy-button:hover { background: var(--vy-primary-hover); }
 .vy-button.secondary { background: #fff; color: var(--vy-text); border: 1px solid var(--vy-border-strong); }
