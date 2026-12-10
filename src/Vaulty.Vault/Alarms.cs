@@ -48,7 +48,10 @@ public sealed class WebhookAlarmChannel(HttpClient http, string url) : IAlarmCha
             vault = vaultName,
             alarms = alarms.Select(a => new { at = a.At, severity = a.Severity, kind = a.Kind, message = a.Message }),
         };
-        using var response = await http.PostAsJsonAsync(url, body, cancellationToken).ConfigureAwait(false);
+        // A body with a known length: simple receivers do not read a chunked body.
+        using var content = new ByteArrayContent(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(body));
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        using var response = await http.PostAsync(url, content, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
     }
 }

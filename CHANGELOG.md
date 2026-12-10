@@ -210,6 +210,10 @@ All notable changes to this project are documented in this file. The format foll
 - The vault's storage service now tells systemd it is ready under its hardened unit; before, the stock detection could
   not see that systemd started it and the start ran into the timeout. When the service does not start, the installer
   now shows the last lines of its log.
+- The vault's webhook alarms are sent with a known length instead of in chunks, so simple receivers read the body
+  (before, they could receive an empty alarm).
+- Test dependencies `System.Formats.Cbor` and `Microsoft.Extensions.Validation` are raised above versions with a known
+  vulnerability.
 - Disk use on a vault is measured on the file system that holds the data root, also when that directory is not a mount
   point itself (on Linux the measurement failed).
 - The installer no longer formats a disk that holds data: a disk it did not format itself (recognized by its label) is
