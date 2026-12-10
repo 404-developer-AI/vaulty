@@ -15,6 +15,7 @@ using Vaulty.Vault;
 //   vaulty-vault identity                                                 this vault's fingerprint for other vaults
 //   vaulty-vault peers [list | confirm <fingerprint> | remove <fingerprint>]   other vaults trusted for moving tenants
 //   vaulty-vault moves                                                    moves of tenants between vaults
+//   vaulty-vault test-alarm                                               send a test message over every alarm channel
 //   vaulty-vault version
 // Client commands are run on the vault's console; pairing from the Vaulty portal replaces them later.
 
@@ -109,11 +110,31 @@ switch (command)
         }
         return 0;
     }
+    case "test-alarm":
+    {
+        using var http = new HttpClient();
+        var channels = AlarmChannels.From(options.Alarms, http);
+        if (channels.Count == 0)
+        {
+            Console.WriteLine("No alarm channel is configured: this vault cannot warn anyone.");
+            return 1;
+        }
+        var now = DateTimeOffset.UtcNow;
+        var results = await AlarmChannels.TestAsync(options.ServerName, channels, now, TimeSpan.FromSeconds(30), CancellationToken.None);
+        var metadata = new MetadataStore(options.MetadataPath);
+        foreach (var (channel, error) in results)
+        {
+            Console.WriteLine(error is null ? $"  {channel}: test alarm sent" : $"  {channel}: FAILED, {error}");
+            metadata.AddEvent(now, error is null ? AlarmService.Info : AlarmService.Warning, "test-alarm",
+                error is null ? $"A test alarm was sent over {channel}." : $"A test alarm could not be sent over {channel}: {error}", alarm: false);
+        }
+        return results.Any(r => r.Error is null) ? 0 : 1;
+    }
     case "version":
         Console.WriteLine($"Vaulty Vault {ProductInfo.Version}");
         return 0;
     default:
-        Console.Error.WriteLine($"Unknown command '{command}'. Use serve, pair, clients, release-wait, clock, releases, events, identity, peers, moves or version.");
+        Console.Error.WriteLine($"Unknown command '{command}'. Use serve, pair, clients, release-wait, clock, releases, events, identity, peers, moves, test-alarm or version.");
         return 2;
 }
 

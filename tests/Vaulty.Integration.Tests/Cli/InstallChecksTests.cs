@@ -130,6 +130,26 @@ public sealed class InstallChecksTests
         return new InstallContext(host, Answers, new HostFacts("vaulty-test.example.com", 8, 16000, false, "ubuntu", "24.04", "x86_64"), FakeHost.Release, "0.1.0", log);
     }
 
+    [Fact]
+    public void The_vaulty_command_link_is_set_once_follows_the_release_and_leaves_a_file_of_the_administrator_alone()
+    {
+        var host = new FakeHost();
+        Paths.EnsureCommand(host);
+        Assert.DoesNotContain(Paths.Command, host.Links.Keys);   // nothing installed: nothing to link to
+
+        host.Links[Paths.Current] = FakeHost.Release;
+        Paths.EnsureCommand(host);
+        Assert.Equal(Paths.CommandTarget, host.Links[Paths.Command]);
+        Paths.UnlinkCommand(host);
+        Assert.DoesNotContain(Paths.Command, host.Links.Keys);
+
+        host.Files[Paths.Command] = "#!/bin/sh\n# the administrator's own wrapper\n";
+        Paths.LinkCommand(host);
+        Assert.DoesNotContain(Paths.Command, host.Links.Keys);
+        Paths.UnlinkCommand(host);
+        Assert.True(host.Files.ContainsKey(Paths.Command));
+    }
+
     private static ProcessResult Done(Action action)
     {
         action();

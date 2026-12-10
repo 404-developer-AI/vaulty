@@ -151,9 +151,14 @@ What the installer sets up:
 - a firewall that lets in only the storage port from `allow_from` (and from the vaults under `peers`), time from
   several NTP sources, SSH off.
 
-At the end the console shows a pairing code; enter it in the Vaulty portal to pair the vault. A new code is made on the
+At the end the installer sends a test alarm over every alarm channel and says whether it went out; check that it
+arrived. `vaulty vault test-alarm` sends another one, for instance after changing the channel in
+`/etc/vaulty-vault/vault.json` and restarting `vaulty-vault`. Then the console shows a pairing code; enter it in the
+Vaulty portal to pair the vault. A new code is made on the
 console with `vaulty vault pair`. Maintenance happens on the console only: `vaulty status`, `vaulty doctor`,
 `vaulty update` (with automatic rollback) and `vaulty vault events | releases | clock | release-wait | clients`.
+Vaulty warns when a paired vault runs an older release than Vaulty itself; update the vault at its console with
+`vaulty update --to <version>`.
 
 ### Moving tenants between vaults
 
@@ -184,8 +189,10 @@ vaulty master-key restore
 vaulty db backup-now | verify | restore --target-time <ts>
 vaulty logs [unit] [--since <ts>]
 vaulty uninstall [--purge --confirm <hostname>]
-vaulty vault pair | events [n] | releases | clock | release-wait | clients | identity | peers | moves | snapshot   (on a vault)
+vaulty vault pair | events [n] | releases | clock | release-wait | clients | identity | peers | moves | test-alarm | snapshot   (on a vault)
 ```
+
+The installer puts `vaulty` on root's PATH as a link `/usr/local/bin/vaulty` to `/opt/vaulty/current/bin/vaulty`.
 
 Every installation step is idempotent; after a failure, fix the cause and run `vaulty install --resume`. An update
 stops the workers first, migrates the database with the new binaries, switches `/opt/vaulty/current` and starts the

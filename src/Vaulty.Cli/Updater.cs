@@ -17,6 +17,7 @@ public sealed class Updater(IHostShell shell, TextWriter log)
     public async Task<int> UpdateAsync(string? releaseDirectory, string? version, bool acceptFormatChange, bool force, CancellationToken ct = default)
     {
         var context = await Reports.InstalledAsync(shell, log, ct).ConfigureAwait(false);
+        Paths.EnsureCommand(shell);
         var current = context.ReleaseDirectory;
         var target = releaseDirectory ?? await DownloadAsync(version ?? "latest", ct).ConfigureAwait(false);
         if (string.Equals(Path.GetFullPath(target), Path.GetFullPath(current), StringComparison.Ordinal))

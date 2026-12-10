@@ -533,6 +533,7 @@ public static class InstallSteps
     internal static Task ReleaseAsync(InstallContext c, CancellationToken ct)
     {
         c.Shell.Symlink(Paths.Current, c.ReleaseDirectory);
+        Paths.LinkCommand(c.Shell);
         return Task.CompletedTask;
     }
 

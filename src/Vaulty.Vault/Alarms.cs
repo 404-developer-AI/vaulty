@@ -29,6 +29,47 @@ public sealed class AlarmOptions
     public bool AnyChannel => !string.IsNullOrEmpty(WebhookUrl) || (!string.IsNullOrEmpty(SmtpHost) && !string.IsNullOrEmpty(MailTo));
 }
 
+/// <summary>The alarm channels an <see cref="AlarmOptions"/> configures, and a test message over each.</summary>
+public static class AlarmChannels
+{
+    public static IReadOnlyList<IAlarmChannel> From(AlarmOptions options, HttpClient http)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var channels = new List<IAlarmChannel>();
+        if (!string.IsNullOrEmpty(options.WebhookUrl)) channels.Add(new WebhookAlarmChannel(http, options.WebhookUrl));
+        if (!string.IsNullOrEmpty(options.SmtpHost) && !string.IsNullOrEmpty(options.MailTo)) channels.Add(new MailAlarmChannel(options));
+        return channels;
+    }
+
+    /// <summary>
+    /// Sends one test message over every channel, each within <paramref name="timeout"/>, and says per channel whether it
+    /// arrived at the receiving server or why not. A channel that fails here would fail for a real alarm too.
+    /// </summary>
+    public static async Task<IReadOnlyList<(string Channel, string? Error)>> TestAsync(string vaultName, IReadOnlyList<IAlarmChannel> channels, DateTimeOffset now,
+        TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(channels);
+        var test = new VaultEvent(0, now, AlarmService.Info, "test-alarm", "A test alarm from the vault's console: this channel works.", true, null);
+        var results = new List<(string, string?)>();
+        foreach (var channel in channels)
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            limit.CancelAfter(timeout);
+            try
+            {
+                await channel.SendAsync(vaultName, [test], limit.Token).ConfigureAwait(false);
+                results.Add((channel.Name, null));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                var reason = ex is OperationCanceledException ? $"no answer within {timeout.TotalSeconds:F0} seconds" : ex.Message.Split('\n')[0].Trim();
+                results.Add((channel.Name, reason));
+            }
+        }
+        return results;
+    }
+}
+
 /// <summary>Sends a batch of alarms; throws when it could not.</summary>
 public interface IAlarmChannel
 {

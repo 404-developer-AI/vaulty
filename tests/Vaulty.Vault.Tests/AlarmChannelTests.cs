@@ -39,4 +39,33 @@ public sealed class AlarmChannelTests
         Assert.Equal("vault-1", json.RootElement.GetProperty("vault").GetString());
         Assert.Equal("pairing-opened", json.RootElement.GetProperty("alarms")[0].GetProperty("kind").GetString());
     }
+
+    private sealed class Failing(string name, Exception error) : IAlarmChannel
+    {
+        public string Name => name;
+        public Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken) => Task.FromException(error);
+    }
+
+    private sealed class Hanging : IAlarmChannel
+    {
+        public string Name => "slow";
+        public Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken) => Task.Delay(Timeout.Infinite, cancellationToken);
+    }
+
+    [Fact]
+    public async Task A_test_alarm_reports_per_channel_whether_it_went_out_and_why_not()
+    {
+        var capture = new Capture();
+        using var http = new HttpClient(capture);
+        var channels = AlarmChannels.From(new AlarmOptions { WebhookUrl = "http://127.0.0.1:9/alarms" }, http).ToList();
+        Assert.Equal("webhook", Assert.Single(channels).Name);
+        channels.Add(new Failing("mail", new InvalidOperationException("The remote certificate was rejected\nmore detail")));
+        channels.Add(new Hanging());
+        var results = await AlarmChannels.TestAsync("vault1.example.com", channels, DateTimeOffset.UtcNow, TimeSpan.FromMilliseconds(200), CancellationToken.None);
+        Assert.Equal([("webhook", null), ("mail", "The remote certificate was rejected"), ("slow", "no answer within 0 seconds")],
+            results.Select(r => (r.Channel, r.Error)).ToArray());
+        using var body = JsonDocument.Parse(capture.Body);
+        Assert.Equal("test-alarm", body.RootElement.GetProperty("alarms")[0].GetProperty("kind").GetString());
+        Assert.Empty(AlarmChannels.From(new AlarmOptions(), http));
+    }
 }

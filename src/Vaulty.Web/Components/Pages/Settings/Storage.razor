@@ -155,7 +155,14 @@
                         @if (st.AlarmChannel) { <span class="vy-status succeeded">Configured</span> }
                         else { <span class="vy-status failed">None: the vault cannot warn anyone itself</span> }
                     </td></tr>
-                    <tr><td>Vault version</td><td>@st.Version</td></tr>
+                    <tr><td>Vault version</td><td>
+                        @st.Version
+                        @if (Vaulty.Core.ReleaseVersion.Compare(st.Version, Vaulty.Core.ProductInfo.Version) < 0)
+                        {
+                            <span class="vy-status partial ml-2">Older than this Vaulty (@Vaulty.Core.ProductInfo.Version)</span>
+                            <span class="ml-2">Update it at its console: <code>vaulty update --to @Vaulty.Core.ProductInfo.Version</code></span>
+                        }
+                    </td></tr>
                 </tbody>
             </MudSimpleTable>
             <h3 class="mt-4 mb-2">Recent vault events</h3>
@@ -442,7 +449,7 @@ else if (_settings is { } current)
     <MudTabPanel Text="@(_settings is { IsVault: true } ? "Pair another vault" : "Pair a vault")">
         <div class="pa-4">
             <p class="vy-muted">
-                Store backups on your own Vaulty Vault. On the vault console, run <code>vaulty-vault pair</code>: it shows a one-time code that is valid for
+                Store backups on your own Vaulty Vault. On the vault console, run <code>vaulty vault pair</code>: it shows a one-time code that is valid for
                 15 minutes. Enter the vault's address and that code here. Vaulty and the vault prove to each other that they know the code, exchange
                 one certificate per role, and Vaulty tests every role. With a wrong or expired code nothing is paired or stored.
             </p>

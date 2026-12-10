@@ -306,6 +306,7 @@ public static class VaultSteps
     {
         await PrepareReleaseAsync(c.Shell, c.ReleaseDirectory, ct).ConfigureAwait(false);
         c.Shell.Symlink(Paths.Current, c.ReleaseDirectory);
+        Paths.LinkCommand(c.Shell);
     }
 
     /// <summary>
@@ -464,9 +465,25 @@ public static class VaultSteps
         await c.Log.WriteLineAsync(report).ConfigureAwait(false);
         await c.Log.WriteLineAsync($"The report above is saved to {path} (mode 0600).").ConfigureAwait(false);
         c.Shell.WriteFile($"{Paths.State}/version", c.Version + "\n", RwR);
+        await TestAlarmAsync(c, ct).ConfigureAwait(false);
         // The pairing code is shown on the console only, never written to a file.
         var pairing = await PairAsync(c.Shell, ct).ConfigureAwait(false);
         await c.Log.WriteLineAsync(pairing).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A test message over every alarm channel, so a channel that does not work (a refused server certificate, a wrong
+    /// port, a closed relay) shows up now and not on the day a real alarm needs it. Never stops the installation.
+    /// </summary>
+    internal static async Task TestAlarmAsync(InstallContext c, CancellationToken ct)
+    {
+        if (c.Answers.Alarms is null) return;
+        var result = await c.Shell.RunAsync("runuser", ["-u", VaultPaths.User, "--", VaultPaths.Program, "test-alarm"], cancellationToken: ct).ConfigureAwait(false);
+        var lines = Redaction.Apply((result.Output + "\n" + result.Error).Trim());
+        await c.Log.WriteLineAsync(result.Succeeded
+            ? $"Test alarm:\n{lines}\nCheck that it arrived."
+            : $"WARNING: the test alarm could not be sent:\n{lines}\nFix the alarm channel in {VaultPaths.Config}, restart {VaultPaths.Service}, then run: vaulty vault test-alarm")
+            .ConfigureAwait(false);
     }
 
     /// <summary>A pairing code from the storage service, as the service user (the database stays the service's own).</summary>

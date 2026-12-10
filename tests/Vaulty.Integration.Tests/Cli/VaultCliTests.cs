@@ -40,6 +40,7 @@ public sealed class VaultCliTests
             ("zfs", "list") when a.Length == 5 => new ProcessResult(datasets.Contains(a[^1]) ? 0 : 1, "", ""),
             ("zfs", "create") => Do(() => datasets.Add(a[^1])),
             ("runuser", _) when a.Contains("pair") => new ProcessResult(0, Pairing, ""),
+            ("runuser", _) when a.Contains("test-alarm") => new ProcessResult(0, "  mail: test alarm sent\n", ""),
             _ => null,
         };
         return host;
@@ -416,6 +417,34 @@ public sealed class VaultCliTests
     }
 
     [Fact]
+    public async Task A_vault_puts_vaulty_on_the_path_and_sends_a_test_alarm_before_the_pairing_code()
+    {
+        var host = VaultHost();
+        using var log = new StringWriter();
+        Assert.True(await Installer.For(Answers).RunAsync(Context(host, log), resume: false) == 0, log.ToString());
+        Assert.Equal(Paths.CommandTarget, host.Links[Paths.Command]);
+        var lines = host.CommandLines.ToList();
+        var test = lines.FindIndex(l => l == "runuser -u vaulty-vault -- /opt/vaulty/current/bin/vaulty-vault test-alarm");
+        Assert.True(test >= 0 && test < lines.FindIndex(l => l.EndsWith("vaulty-vault pair", StringComparison.Ordinal)));
+        Assert.Contains("mail: test alarm sent", log.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_test_alarm_that_fails_is_a_warning_and_does_not_stop_the_installation()
+    {
+        var host = VaultHost();
+        var inner = host.Script;
+        host.Script = (f, a) => f == "runuser" && a.Contains("test-alarm")
+            ? new ProcessResult(1, "  mail: FAILED, the remote certificate was rejected\n", "")
+            : inner!(f, a);
+        using var log = new StringWriter();
+        Assert.True(await Installer.For(Answers).RunAsync(Context(host, log), resume: false) == 0, log.ToString());
+        Assert.Contains("WARNING: the test alarm could not be sent", log.ToString(), StringComparison.Ordinal);
+        Assert.Contains("vaulty vault test-alarm", log.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Pairing code", log.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Uninstall_purge_removes_the_vault_but_only_exports_its_pool()
     {
         var host = await InstalledAsync();
@@ -426,6 +455,7 @@ public sealed class VaultCliTests
         Assert.Contains("userdel vaulty-vault", host.CommandLines);
         Assert.DoesNotContain(host.Files.Keys, k => k.StartsWith(VaultPaths.Etc, StringComparison.Ordinal) || k.StartsWith("/etc/systemd/system/vaulty-vault", StringComparison.Ordinal));
         Assert.Contains("exported, not destroyed", output.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(Paths.Command, host.Links.Keys);
     }
 
     [Fact]

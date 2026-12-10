@@ -221,6 +221,7 @@ public static class CliApp
     private static async Task<int> StatusAsync(string[] args, IHostShell shell, TextWriter output, CancellationToken ct)
     {
         var context = await Reports.InstalledAsync(shell, output, ct).ConfigureAwait(false);
+        Paths.EnsureCommand(shell);
         if (context.Answers.IsVault) return await VaultStatusAsync(context, args, shell, output, ct).ConfigureAwait(false);
         var units = new JsonObject();
         foreach (var unit in Paths.Services(context.Workers).Append("postgresql@17-main.service").Append("caddy.service"))
@@ -255,6 +256,7 @@ public static class CliApp
     private static async Task<int> DoctorAsync(IHostShell shell, TextWriter output, CancellationToken ct)
     {
         var context = await Reports.InstalledAsync(shell, output, ct).ConfigureAwait(false);
+        Paths.EnsureCommand(shell);
         if (context.Answers.IsVault)
         {
             var (vaultFindings, lines) = await VaultDoctor.CheckAsync(shell, context.Answers, DateTimeOffset.UtcNow, ct).ConfigureAwait(false);
@@ -407,6 +409,7 @@ public static class CliApp
         await shell.RunAsync("docker", ["compose", "-p", "vaulty", "down", "--volumes", "--remove-orphans"], cancellationToken: ct).ConfigureAwait(false);
         foreach (var unit in Paths.UnitTemplates) if (shell.FileExists(Paths.Join(Paths.Units, unit))) shell.DeleteFile(Paths.Join(Paths.Units, unit));
         await shell.SystemctlAsync("daemon-reload").ConfigureAwait(false);
+        Paths.UnlinkCommand(shell);
         shell.DeleteDirectory(Paths.Root);
         if (!purge)
         {
@@ -484,10 +487,10 @@ public static class CliApp
             await VaultSnapshots.RunAsync(shell, DateTimeOffset.UtcNow, output, ct).ConfigureAwait(false);
             return 0;
         }
-        if (command is not ("pair" or "events" or "releases" or "clock" or "release-wait" or "clients" or "identity" or "peers" or "moves" or "version"))
+        if (command is not ("pair" or "events" or "releases" or "clock" or "release-wait" or "clients" or "identity" or "peers" or "moves" or "test-alarm" or "version"))
         {
             throw new InstallException(
-                "Use: vaulty vault pair | events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ... | identity | peers [confirm|remove <fingerprint>] | moves | snapshot");
+                "Use: vaulty vault pair | events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ... | identity | peers [confirm|remove <fingerprint>] | moves | test-alarm | snapshot");
         }
         if (!shell.FileExists(VaultPaths.Config)) throw new InstallException("This host is not a vault.");
         await output.WriteLineAsync(await VaultSteps.AsServiceAsync(shell, args, ct).ConfigureAwait(false)).ConfigureAwait(false);
@@ -506,6 +509,7 @@ public static class CliApp
         }
         foreach (var unit in VaultPaths.UnitTemplates) if (shell.FileExists(Paths.Join(Paths.Units, unit))) shell.DeleteFile(Paths.Join(Paths.Units, unit));
         await shell.SystemctlAsync("daemon-reload").ConfigureAwait(false);
+        Paths.UnlinkCommand(shell);
         shell.DeleteDirectory(Paths.Root);
         if (!purge)
         {

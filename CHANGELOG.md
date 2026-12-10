@@ -191,6 +191,13 @@ All notable changes to this project are documented in this file. The format foll
   and against PostgreSQL two vaults behind Vaulty with real backups: a tenant and a protected object move while
   backups go on, the first vault's copy is cleaned up and the tenant verifies on the second vault.
 
+- Vaulty warns when a paired vault runs an older release than Vaulty itself: an alert per vault, with the command
+  that updates it, cleared once the vault has caught up. The storage settings show the same next to the vault's
+  version.
+- `vaulty vault test-alarm` sends a test message over every alarm channel of a vault and says per channel whether it
+  went out or why not. The vault installer sends one before it shows the pairing code; a channel that fails is a
+  warning, never a reason to stop the installation.
+
 ### Changed
 
 - The version is now 0.2.0 in development.
@@ -213,6 +220,11 @@ All notable changes to this project are documented in this file. The format foll
 - On a fresh Ubuntu with a TPM 2.0, the installer saw no TPM: systemd needs TPM libraries that are not installed by
   default. When a TPM device is present, the installer now installs them and probes again, so the master key and the
   disks are bound to the TPM.
+- `vaulty` is now on the PATH of both installation profiles (a link in `/usr/local/bin` to the current release, so it
+  follows updates and rollbacks); before, it only ran with its full path. Hosts installed earlier get the link at their
+  next `vaulty status`, `vaulty doctor` or `vaulty update`; uninstalling removes it, and a file of the administrator's
+  own at that path is left alone.
+- The storage settings named the pairing command on a vault's console wrongly; it is `vaulty vault pair`.
 - The installation wizard no longer lists the system disk among the empty disks; a disk with a partition table is not
   offered.
 - The installer now says where the host name points before it starts (an address of this host, another address that

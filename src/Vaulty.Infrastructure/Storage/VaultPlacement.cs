@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using Dapper;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using Vaulty.Core;
 using Vaulty.Core.Abstractions;
 using Vaulty.Infrastructure.Audit;
 using Vaulty.Infrastructure.Database;
@@ -29,9 +30,13 @@ public enum VaultFillLevel
 }
 
 /// <summary>The capacity of one paired vault, read from its status; <see cref="Error"/> when it could not be reached.</summary>
-public sealed record VaultCapacity(VaultSettings Vault, long TotalBytes, long FreeBytes, int Tenants, string? Error = null)
+/// <param name="Version">The release the vault runs, as it reports it; null when it could not be reached.</param>
+public sealed record VaultCapacity(VaultSettings Vault, long TotalBytes, long FreeBytes, int Tenants, string? Error = null, string? Version = null)
 {
     public bool Reachable => Error is null;
+
+    /// <summary>The vault runs an older release than this Vaulty: it lacks fixes and features Vaulty may rely on.</summary>
+    public bool Outdated => Reachable && ReleaseVersion.Compare(Version, ProductInfo.Version) < 0;
 
     public double UsedFraction => TotalBytes <= 0 ? 1 : 1 - (double)FreeBytes / TotalBytes;
 
@@ -127,6 +132,9 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
 {
     public const string AlertKind = "vault.placement";
     public const string CapacityAlertKind = "vault.capacity";
+
+    /// <summary>A vault that runs an older release than this Vaulty (one alert per vault).</summary>
+    public const string VersionAlertKind = "vault.version";
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan AskTimeout = TimeSpan.FromSeconds(20);
     private readonly ConcurrentDictionary<Guid, (Guid Vault, DateTimeOffset At)> _cache = new();
@@ -534,6 +542,13 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
                     used_percent = Math.Round(c.UsedFraction * 100, 1), tenants = c.Tenants, reachable = c.Reachable,
                 }, now, cancellationToken).ConfigureAwait(false);
             }
+            foreach (var c in capacities.Where(c => c.Reachable))
+            {
+                await SetPlatformAlertAsync(session, $"{VersionAlertKind}.{c.Vault.Id:N}", VersionAlert(c), new
+                {
+                    vault = c.Vault.Id, name = c.Vault.ServerName, vault_version = c.Version, vaulty_version = ProductInfo.Version,
+                }, now, cancellationToken).ConfigureAwait(false);
+            }
             await SetPlatformAlertAsync(session, $"{CapacityAlertKind}.no-room",
                 noRoom ? ("critical", "No vault takes new tenants: every vault is full or cannot be reached. A new tenant cannot get its first backup. Add a vault in Settings > Storage.") : null,
                 new { vaults = capacities.Count }, now, cancellationToken).ConfigureAwait(false);
@@ -556,7 +571,7 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
                 var api = new VaultApi(http);
                 var status = await api.StatusAsync(cancellationToken).ConfigureAwait(false);
                 var tenant = tenantId is { } id ? await api.TenantAsync(id, cancellationToken).ConfigureAwait(false) : null;
-                return new Answer(vault, new VaultCapacity(vault, status.TotalBytes, status.FreeBytes, status.Tenants), tenant, null);
+                return new Answer(vault, new VaultCapacity(vault, status.TotalBytes, status.FreeBytes, status.Tenants, Version: status.Version), tenant, null);
             }
             catch (Exception ex) when (ex is HttpRequestException or ObjectStoreException or TaskCanceledException or InvalidOperationException
                                            or System.Security.Cryptography.CryptographicException)
@@ -628,6 +643,16 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
                 new { kind, message = a.Message, details = System.Text.Json.JsonSerializer.Serialize(details) }, session.Transaction, cancellationToken: cancellationToken))
                 .ConfigureAwait(false);
         }
+    }
+
+    /// <summary>The warning for a vault that runs an older release than this Vaulty, with the command that updates it.</summary>
+    public static (string Severity, string Message)? VersionAlert(VaultCapacity capacity)
+    {
+        ArgumentNullException.ThrowIfNull(capacity);
+        return capacity.Outdated
+            ? ("warning", $"The vault {capacity.Vault.Label} runs {capacity.Version}, older than this Vaulty ({ProductInfo.Version}). " +
+                          $"Update it at its console: vaulty update --to {ProductInfo.Version}")
+            : null;
     }
 
     private static string Percent(double fraction) => (fraction * 100).ToString("0", CultureInfo.InvariantCulture) + " %";

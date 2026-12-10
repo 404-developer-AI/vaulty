@@ -21,6 +21,47 @@ public static class Paths
     public const string PgConf = "/etc/postgresql/17/main";
     public const string Units = "/etc/systemd/system";
 
+    /// <summary>The <c>vaulty</c> command on root's PATH, a link to the current release's CLI (it follows updates and rollbacks).</summary>
+    public const string Command = "/usr/local/bin/vaulty";
+    public const string CommandTarget = "/opt/vaulty/current/bin/vaulty";
+
+    /// <summary>
+    /// Puts <c>vaulty</c> on the PATH. A link that already points to the current release is left alone, and so is a file
+    /// of the administrator's own at that path.
+    /// </summary>
+    public static void LinkCommand(IHostShell shell)
+    {
+        ArgumentNullException.ThrowIfNull(shell);
+        var link = shell.ReadLink(Command);
+        if (link == CommandTarget || (link is null && shell.FileExists(Command))) return;
+        shell.Symlink(Command, CommandTarget);
+    }
+
+    /// <summary>
+    /// The link for a host installed before Vaulty made it: set by the commands an administrator runs with the full path
+    /// (status, doctor, update). Not being able to set it is no reason to fail those commands.
+    /// </summary>
+    public static void EnsureCommand(IHostShell shell)
+    {
+        ArgumentNullException.ThrowIfNull(shell);
+        if (shell.ReadLink(Current) is null) return;
+        try
+        {
+            LinkCommand(shell);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InstallException)
+        {
+            // Not root, or a file of the administrator's own at that path: leave it.
+        }
+    }
+
+    /// <summary>Removes the <c>vaulty</c> link, only when it is Vaulty's own.</summary>
+    public static void UnlinkCommand(IHostShell shell)
+    {
+        ArgumentNullException.ThrowIfNull(shell);
+        if (shell.ReadLink(Command) == CommandTarget) shell.DeleteFile(Command);
+    }
+
     /// <summary>Joins host paths with '/', whatever platform the CLI was built or tested on.</summary>
     public static string Join(params string[] parts) =>
         string.Join('/', parts.Select((p, i) => i == 0 ? p.TrimEnd('/') : p.Trim('/')).Where(p => p.Length > 0 || parts.Length == 1));

@@ -130,7 +130,7 @@ internal sealed class FakeHost : IHostShell
     public void WriteFile(string path, string content, UnixFileMode mode) { Files[path] = content; Modes[path] = mode; }
     public Dictionary<string, UnixFileMode> Modes { get; } = new(StringComparer.Ordinal);
     public void CreateDirectory(string path, UnixFileMode mode) => Directories.Add(path);
-    public void DeleteFile(string path) => Files.Remove(path);
+    public void DeleteFile(string path) { Files.Remove(path); Links.Remove(path); }
     public void DeleteDirectory(string path) { Directories.Remove(path); foreach (var f in Files.Keys.Where(k => k.StartsWith(path + "/", StringComparison.Ordinal)).ToList()) Files.Remove(f); }
     public void Symlink(string link, string target) => Links[link] = target;
     public string? ReadLink(string path) => Links.GetValueOrDefault(path);
@@ -281,6 +281,7 @@ public sealed class CliTests
         Assert.True(At("enable --now vaulty-temporal.service") < At("enable --now vaulty-api.service"));
         Assert.True(At("enable --now vaulty-worker@2.service") < At("enable --now vaulty-gc.service"));
         Assert.Equal(FakeHost.Release, host.Links[Paths.Current]);
+        Assert.Equal(Paths.CommandTarget, host.Links[Paths.Command]);
         // systemd refuses to start a unit whose ReadWritePaths do not exist.
         foreach (var unit in Paths.UnitTemplates)
         {
@@ -585,6 +586,7 @@ public sealed class CliTests
         // Uninstall --purge closes both disks and removes their lines.
         Assert.Equal(0, await CliApp.RunAsync(["uninstall", "--purge", "--confirm", "vaulty-test.example.com"], host, TextWriter.Null, TextWriter.Null, checkRoot: false));
         Assert.Contains("cryptsetup close vaulty-staging", host.CommandLines);
+        Assert.DoesNotContain(Paths.Command, host.Links.Keys);
         Assert.Contains("cryptsetup close vaulty-data", host.CommandLines);
     }
 

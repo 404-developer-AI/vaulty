@@ -27,6 +27,21 @@ public sealed class VaultPlacementRulesTests
     private static VaultCapacity Capacity(string name, long total, double used, int tenants = 0) =>
         new(new VaultSettings("vault.example.com:8475", name, new string('a', 64), DateTimeOffset.UtcNow, new Dictionary<string, string>()) { Id = Guid.NewGuid() }, total, (long)(total * (1 - used)), tenants);
 
+    [Fact]
+    public void A_vault_on_an_older_release_gets_a_warning_with_the_update_command_and_an_equal_newer_or_unreachable_one_none()
+    {
+        var older = Capacity("vault1", 1L << 40, 0.1) with { Version = "0.0.1" };
+        var alert = VaultPlacement.VersionAlert(older);
+        Assert.NotNull(alert);
+        Assert.Equal("warning", alert.Value.Severity);
+        Assert.Contains("runs 0.0.1", alert.Value.Message, StringComparison.Ordinal);
+        Assert.Contains($"vaulty update --to {Vaulty.Core.ProductInfo.Version}", alert.Value.Message, StringComparison.Ordinal);
+        Assert.Null(VaultPlacement.VersionAlert(older with { Version = Vaulty.Core.ProductInfo.Version }));
+        Assert.Null(VaultPlacement.VersionAlert(older with { Version = "999.0.0" }));
+        Assert.Null(VaultPlacement.VersionAlert(older with { Version = null }));
+        Assert.Null(VaultPlacement.VersionAlert(older with { Error = "connection refused" }));
+    }
+
     [Theory]
     [InlineData(0.0, VaultFillLevel.Accepting)]
     [InlineData(0.799, VaultFillLevel.Accepting)]
@@ -160,6 +175,8 @@ public sealed class VaultPlacementTests(PostgresDatabase db) : IClassFixture<Pos
         var alerts = await OpenAlertsAsync();
         Assert.Contains(alerts, a => a.Kind == $"vault.capacity.{rig.VaultA.Id:N}" && a.Severity == "warning");
         Assert.Contains(alerts, a => a.Kind == $"vault.capacity.{rig.VaultB.Id:N}" && a.Severity == "critical");
+        // Both vaults run this same release: no version warning.
+        Assert.DoesNotContain(alerts, a => a.Kind.StartsWith(VaultPlacement.VersionAlertKind, StringComparison.Ordinal));
 
         // Room again: the alerts close.
         rig.DiskA.UsedFraction = 0.30;
