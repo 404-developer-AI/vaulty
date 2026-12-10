@@ -193,7 +193,14 @@ jobs:
           sudo systemctl stop mysql nginx apache2 2>/dev/null || true
           sudo apt-get purge -y -qq 'postgresql*' 2>/dev/null || true
           sudo rm -rf /etc/postgresql /var/lib/postgresql
-          printf 'profile: all-in-one\nenvironment: development\nfqdn: localhost\nadmin_email: admin@example.com\nworkers:\n  instances: 1\n' > answers.yaml
+          # Three disks are required: loop devices on sparse files stand in for the PostgreSQL and work space disks.
+          sudo mkdir -p /mnt/vaulty-ci-disks
+          sudo truncate -s 256G /mnt/vaulty-ci-disks/postgresql.img
+          sudo truncate -s 128G /mnt/vaulty-ci-disks/staging.img
+          pg_disk=$(sudo losetup --find --show /mnt/vaulty-ci-disks/postgresql.img)
+          staging_disk=$(sudo losetup --find --show /mnt/vaulty-ci-disks/staging.img)
+          printf 'profile: all-in-one\nenvironment: development\nfqdn: localhost\nadmin_email: admin@example.com\nworkers:\n  instances: 1\ndisks:\n  postgresql: %s\n  staging: %s\n' \
+            "$pg_disk" "$staging_disk" > answers.yaml
           sudo install -m 0600 -o root -g root answers.yaml /root/vaulty-answers.yaml
           curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/get-vaulty.sh" -o get-vaulty.sh
           sudo VAULTY_REPO="$GITHUB_REPOSITORY" bash get-vaulty.sh --version "$VERSION" --answers /root/vaulty-answers.yaml
