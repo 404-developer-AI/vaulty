@@ -128,6 +128,13 @@ public sealed class VaultCliTests
         foreach (var unit in VaultPaths.UnitTemplates) Assert.Empty(Templates.PlaceholdersOf(host.Files[$"/etc/systemd/system/{unit}"]));
         Assert.Contains("OnCalendar=Sat *-*-01..07 06:00:00", host.Files["/etc/systemd/system/vaulty-vault-scrub.timer"], StringComparison.Ordinal);
         Assert.Contains("CapabilityBoundingSet=CAP_LINUX_IMMUTABLE\n", host.Files["/etc/systemd/system/vaulty-vault.service"], StringComparison.Ordinal);
+        // systemd forces no-new-privileges on a filter that blocks capset or the setuid family, and that would strip the
+        // seal helper of its file capability.
+        var deny = host.Files["/etc/systemd/system/vaulty-vault.service"].Split('\n').Where(l => l.StartsWith("SystemCallFilter=~", StringComparison.Ordinal))
+            .SelectMany(l => l["SystemCallFilter=~".Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries)).ToList();
+        Assert.NotEmpty(deny);
+        Assert.DoesNotContain(deny, d => d is "@privileged" or "@setuid" or "capset" || d.StartsWith("set", StringComparison.Ordinal) && d.Contains("id", StringComparison.Ordinal));
+        Assert.Contains("NoNewPrivileges=no\n", host.Files["/etc/systemd/system/vaulty-vault.service"], StringComparison.Ordinal);
 
         // The first snapshots exist before the service starts; SSH goes off after the health check.
         Assert.Equal(2, host.Files[VaultPaths.Ledger].Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
@@ -336,6 +343,8 @@ public sealed class VaultCliTests
             ("stat", var s) when s.EndsWith("vaulty-vault-seal", StringComparison.Ordinal) => new ProcessResult(0, "root 755\n", ""),
             ("stat", var s) when s.EndsWith(VaultPaths.KeysConfig, StringComparison.Ordinal) => new ProcessResult(0, "644 root\n", ""),
             ("getcap", _) => new ProcessResult(0, $"{a[0]} cap_linux_immutable=ep\n", ""),
+            ("systemctl", var s) when s.StartsWith("show -p MainPID", StringComparison.Ordinal) => new ProcessResult(0, "4339\n", ""),
+            ("cat", "/proc/4339/status") => new ProcessResult(0, "Name:\tvaulty-vault\nNoNewPrivs:\t0\nSeccomp:\t2\n", ""),
             ("zpool", "status -p vaulty") => new ProcessResult(0, CleanStatus, ""),
             ("zfs", var s) when s.StartsWith("get", StringComparison.Ordinal) => new ProcessResult(0, "1048576\noff\noff\n", ""),
             ("zfs", var s) when s.StartsWith("list -H -p -t snapshot", StringComparison.Ordinal) => new ProcessResult(0, snapshots, ""),
@@ -375,6 +384,8 @@ public sealed class VaultCliTests
         Assert.Contains(await With((f, a) => f == "systemctl" && a[0] == "is-active" && a[1] == "ssh.socket" ? new ProcessResult(0, "active\n", "") : null),
             f => f.Contains("ssh.socket is running", StringComparison.Ordinal));
         Assert.Contains(await With((f, _) => f == "getcap" ? new ProcessResult(0, "", "") : null), f => f.Contains("does not hold CAP_LINUX_IMMUTABLE", StringComparison.Ordinal));
+        Assert.Contains(await With((f, a) => f == "cat" && a[0] == "/proc/4339/status" ? new ProcessResult(0, "NoNewPrivs:\t1\n", "") : null),
+            f => f.Contains("runs with no-new-privileges", StringComparison.Ordinal));
         Assert.Contains(await With((f, _) => f == "ss" ? new ProcessResult(0, Listeners + "\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n", "") : null),
             f => f.Contains("tcp port 22", StringComparison.Ordinal));
         Assert.Contains(await With((f, a) => f == "zfs" && a[0] == "list" ? new ProcessResult(0, "", "") : null),

@@ -36,6 +36,36 @@ public sealed class DiscoveryWorkflow
     }
 }
 
+public sealed record DiscoverySweepResult(int Started, int AlreadyRunning);
+
+/// <summary>
+/// Discovers every connected tenant once a day without anyone pressing Discover, so new mailboxes and drives show up
+/// (and, when the tenant protects new objects, are backed up) within a day. Runs every hour and takes a 24th of the
+/// tenants each time, the longest waiting first: the Graph load is spread over the day.
+/// </summary>
+[Workflow]
+public sealed class DiscoverySweepWorkflow
+{
+    public const string Id = "tenant-discovery";
+    public const string Cron = "23 * * * *";
+    public static readonly TimeSpan Interval = TimeSpan.FromHours(24);
+
+    [WorkflowRun]
+    public async Task<DiscoverySweepResult> RunAsync()
+    {
+        var due = await Workflow.ExecuteActivityAsync((TenantActivities a) => a.DueDiscoveriesAsync(Workflow.UtcNow), ActivityPolicies.Database());
+        int started = 0, running = 0;
+        foreach (var tenant in due)
+        {
+            // Each discovery is its own workflow and job, exactly as when someone presses Discover; one that is running
+            // already (pressed just now) counts as today's.
+            if (await Workflow.ExecuteActivityAsync((TenantActivities a) => a.StartDiscoveryAsync(tenant), ActivityPolicies.Database())) started++;
+            else running++;
+        }
+        return new DiscoverySweepResult(started, running);
+    }
+}
+
 /// <summary>Checks every connected tenant once an hour (cron) so lost consent is shown and alerted within the hour.</summary>
 [Workflow]
 public sealed class TenantHealthWorkflow
@@ -77,6 +107,30 @@ public sealed class TenantActivities(NpgsqlDataSource dataSource, GraphServices 
         var result = await discovery.ApplyAsync(input.OrganizationId, input.TenantId, found, context.CancellationToken);
         logger.LogInformation("Discovery of tenant {TenantId} found {Count} objects", input.TenantId, found.Count);
         return result.Counts();
+    }
+
+    /// <summary>The tenants whose last discovery is a day old or more: a 24th of the connected tenants (at least one) per call.</summary>
+    [Activity]
+    public async Task<List<TenantRef>> DueDiscoveriesAsync(DateTime now)
+    {
+        var connected = (await new TenantHealthCheck(dataSource, graph.Tokens, clock).ConnectedTenantsAsync().ConfigureAwait(false)).Count;
+        if (connected == 0) return [];
+        var limit = (connected + 23) / 24;
+        var since = new DateTimeOffset(DateTime.SpecifyKind(now, DateTimeKind.Utc)) - DiscoverySweepWorkflow.Interval;
+        await using var connection = await dataSource.OpenConnectionAsync().ConfigureAwait(false);
+        var due = await Dapper.SqlMapper.QueryAsync<(Guid, Guid)>(connection,
+            "SELECT organization_id, tenant_id FROM vaulty.discovery_due_tenants(@since, @limit)", new { since, limit }).ConfigureAwait(false);
+        return due.Select(t => new TenantRef(t.Item1, t.Item2)).ToList();
+    }
+
+    /// <summary>Starts a discovery of the tenant on this worker's queue; false when one is running already.</summary>
+    [Activity]
+    public async Task<bool> StartDiscoveryAsync(TenantRef tenant)
+    {
+        ArgumentNullException.ThrowIfNull(tenant);
+        var context = ActivityExecutionContext.Current;
+        return await TemporalWorkflowStarter.StartDiscoveryAsync(context.TemporalClient, dataSource, tenant.OrganizationId, tenant.TenantId, null,
+            context.Info.TaskQueue, context.CancellationToken).ConfigureAwait(false) is not null;
     }
 
     [Activity]
@@ -188,25 +242,47 @@ public sealed class TemporalWorkflowStarter(Func<Task<ITemporalClient>> client, 
 
     public async Task<Guid> StartDiscoveryAsync(Guid organizationId, Guid tenantId, Guid requestedBy, CancellationToken cancellationToken = default)
     {
+        var temporal = await client().ConfigureAwait(false);
+        var (jobId, _) = await StartDiscoveryCoreAsync(temporal, dataSource, organizationId, tenantId, requestedBy, TaskQueues.Backup, cancellationToken)
+            .ConfigureAwait(false);
+        return jobId;
+    }
+
+    /// <summary>
+    /// Creates the discovery job and starts its workflow; returns the job id, or null when a discovery of the tenant is
+    /// running already (the new job is then closed as such). Used by the Discover button and the daily discovery.
+    /// </summary>
+    public static async Task<Guid?> StartDiscoveryAsync(ITemporalClient temporal, NpgsqlDataSource dataSource, Guid organizationId, Guid tenantId,
+        Guid? requestedBy, string taskQueue, CancellationToken cancellationToken = default)
+    {
+        var (jobId, started) = await StartDiscoveryCoreAsync(temporal, dataSource, organizationId, tenantId, requestedBy, taskQueue, cancellationToken)
+            .ConfigureAwait(false);
+        return started ? jobId : null;
+    }
+
+    private static async Task<(Guid JobId, bool Started)> StartDiscoveryCoreAsync(ITemporalClient temporal, NpgsqlDataSource dataSource, Guid organizationId,
+        Guid tenantId, Guid? requestedBy, string taskQueue, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(temporal);
         var jobId = await JobRecords.CreateAsync(dataSource, organizationId, JobKind.Discovery, tenantId, null, requestedBy, cancellationToken)
             .ConfigureAwait(false);
-        var temporal = await client().ConfigureAwait(false);
         try
         {
             await temporal.StartWorkflowAsync((DiscoveryWorkflow w) => w.RunAsync(new DiscoveryInput(jobId, organizationId, tenantId)),
-                new WorkflowOptions(DiscoveryWorkflowId(tenantId), TaskQueues.Backup)
+                new WorkflowOptions(DiscoveryWorkflowId(tenantId), taskQueue)
                 {
                     IdConflictPolicy = Temporalio.Api.Enums.V1.WorkflowIdConflictPolicy.Fail,
                     IdReusePolicy = Temporalio.Api.Enums.V1.WorkflowIdReusePolicy.AllowDuplicate,
                 }).ConfigureAwait(false);
+            return (jobId, true);
         }
         catch (WorkflowAlreadyStartedException)
         {
             // A discovery of this tenant is already running; the new job record is closed as such.
             await JobRecords.FinishAsync(dataSource, organizationId, jobId, JobState.Cancelled, Infrastructure.Notifications.JobsService.DiscoveryAlreadyRunning,
                 cancellationToken).ConfigureAwait(false);
+            return (jobId, false);
         }
-        return jobId;
     }
 }
 

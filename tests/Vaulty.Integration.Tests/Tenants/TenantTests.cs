@@ -321,6 +321,71 @@ public sealed class TenantTests(PostgresDatabase db) : IClassFixture<PostgresDat
         Assert.Equal("active", (await tenants.ProtectedObjectsAsync(org, tenantId)).Single(o => o.Id == u1Mailbox.Id).State);
     }
 
+    [PostgresFact]
+    public async Task Every_connected_tenant_is_discovered_once_a_day_and_new_objects_that_wait_to_be_selected_raise_one_alert()
+    {
+        var (org, customer, admin, api, secrets) = await OrganizationAsync();
+        var tenants = Tenants(api, secrets);
+        async Task<Guid> Connect(string name) =>
+            await tenants.CompleteConnectAsync(org, admin, (await tenants.BeginConnectAsync(org, admin, customer, name)).Id, Guid.NewGuid(), Guid.NewGuid());
+        var a = await Connect("Daily A");
+        var b = await Connect("Daily B");
+        var c = await Connect("Daily C");
+        await using var owner = new NpgsqlConnection(db.Migrator);
+        await owner.ExecuteAsync("UPDATE vaulty.tenants SET consent_state = 'granted' WHERE id = ANY(@ids)", new { ids = new[] { a, b } });
+
+        // The worker asks which tenants are due: never discovered and consent granted (c has no consent yet).
+        await using var worker = new NpgsqlConnection(db.Worker);
+        async Task<List<Guid>> Due(DateTimeOffset since) =>
+            (await worker.QueryAsync<Guid>("SELECT tenant_id FROM vaulty.discovery_due_tenants(@since, 100000)", new { since }))
+                .Where(t => t == a || t == b || t == c).ToList();
+        var now = DateTimeOffset.UtcNow;
+        Assert.Equal(new[] { a, b }.Order(), (await Due(now.AddDays(-1))).Order());
+
+        // a was discovered an hour ago (by hand or scheduled, both count), b two days ago: only b is due today, and the
+        // longest waiting tenant comes first.
+        await owner.ExecuteAsync(
+            """
+            INSERT INTO vaulty.jobs (id, organization_id, tenant_id, kind, state, created_at) VALUES
+                (gen_random_uuid(), @org, @a, 'discovery', 'succeeded', now() - interval '1 hour'),
+                (gen_random_uuid(), @org, @b, 'discovery', 'failed', now() - interval '2 days'),
+                (gen_random_uuid(), @org, @b, 'backup', 'succeeded', now());
+            """, new { org, a, b });
+        Assert.Equal([b], await Due(now.AddDays(-1)));
+        Assert.Equal([b, a], await Due(now.AddMinutes(1)));
+
+        // The first discovery finds everything and raises nothing; a new colleague found later is news.
+        var users = new List<string> { "u1", "u2", "u3", "room1" };
+        MockDirectory(() => users);
+        var graph = new GraphClient(GraphPipeline.Create(new ScriptedTokens(), new Graph.Http.GraphThrottle()), new Uri($"{_graph.Url}/v1.0/"));
+        var discovery = new TenantDiscovery(api, graph, TimeProvider.System);
+        const string Open = "SELECT count(*) FROM vaulty.alerts WHERE tenant_id = @a AND kind = 'tenant.new_objects' AND resolved_at IS NULL";
+        const string Events = "SELECT count(*) FROM vaulty.notification_events WHERE tenant_id = @a AND kind = 'tenant.new_objects'";
+        await discovery.ApplyAsync(org, a, await discovery.FindAsync(a));
+        Assert.Equal(0, await owner.ExecuteScalarAsync<int>(Open, new { a }));
+
+        users.Add("u4");
+        Assert.Equal(2, (await discovery.ApplyAsync(org, a, await discovery.FindAsync(a))).NotSelected); // mailbox and OneDrive
+        Assert.Equal(1, await owner.ExecuteScalarAsync<int>(Open, new { a }));
+        Assert.Contains("2 new mailboxes and OneDrives in tenant Daily A that are not backed up",
+            await owner.ExecuteScalarAsync<string>("SELECT message FROM vaulty.alerts WHERE tenant_id = @a AND kind = 'tenant.new_objects'", new { a }),
+            StringComparison.Ordinal);
+
+        // More news the next day keeps the one open alert (and one notification) until someone dismisses it.
+        users.Add("u5");
+        await discovery.ApplyAsync(org, a, await discovery.FindAsync(a));
+        Assert.Equal(1, await owner.ExecuteScalarAsync<int>(Open, new { a }));
+        Assert.Equal(1, await owner.ExecuteScalarAsync<int>(Events, new { a }));
+        Assert.True(Vaulty.Core.Notifications.NotificationKinds.Exists("tenant.new_objects"));
+
+        // An empty answer from Microsoft 365 is a fault, never every user leaving: nothing becomes source deleted.
+        var kept = users.ToList();
+        users.Clear();
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await discovery.ApplyAsync(org, a, await discovery.FindAsync(a)));
+        Assert.DoesNotContain(await tenants.ProtectedObjectsAsync(org, a), o => o.State == "source_deleted");
+        users.AddRange(kept);
+    }
+
     /// <summary>Users and per-user batch answers: u2 is a shared mailbox (no OneDrive), room1 a room, u1 has an archive.</summary>
     private void MockDirectory(Func<List<string>> users)
     {

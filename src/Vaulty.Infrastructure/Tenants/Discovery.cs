@@ -98,6 +98,16 @@ public sealed class TenantDiscovery(NpgsqlDataSource dataSource, GraphClient gra
         var protectNew = await session.Connection.ExecuteScalarAsync<bool>(new CommandDefinition(
             "SELECT protect_new_objects FROM vaulty.tenants WHERE id = @tenantId", new { tenantId }, session.Transaction,
             cancellationToken: cancellationToken)).ConfigureAwait(false);
+        // The first discovery of a tenant finds everything; only what turns up later is news.
+        var known = await session.Connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+            "SELECT EXISTS (SELECT 1 FROM vaulty.protected_objects WHERE tenant_id = @tenantId)", new { tenantId }, session.Transaction,
+            cancellationToken: cancellationToken)).ConfigureAwait(false);
+        // A tenant never empties at once: an empty answer is a fault on the way, not every user leaving. Nothing is
+        // marked as source deleted on it; the discovery fails and is tried again.
+        if (known && found.Count == 0)
+        {
+            throw new InvalidOperationException("Microsoft 365 returned no users for this tenant; nothing was changed. Discovery is tried again later.");
+        }
         foreach (var o in found)
         {
             var state = !o.Protectable ? "not_protected" : protectNew ? "active" : "excluded";
@@ -130,6 +140,17 @@ public sealed class TenantDiscovery(NpgsqlDataSource dataSource, GraphClient gra
             UPDATE vaulty.protected_objects SET state = 'source_deleted', source_deleted_at = @now
              WHERE tenant_id = @tenantId AND state <> 'source_deleted' AND NOT ((kind || chr(31) || source_id) = ANY(@foundKeys))
             """, new { tenantId, now, foundKeys }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        if (known && notSelected > 0)
+        {
+            var name = await session.Connection.ExecuteScalarAsync<string>(new CommandDefinition("SELECT display_name FROM vaulty.tenants WHERE id = @tenantId",
+                new { tenantId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+            // One open alert per tenant: it stays until someone dismisses it, and the protected objects list shows what is not selected.
+            await Retention.Alerts.RaiseAsync(session, tenantId, null, Core.Notifications.NotificationKinds.NewObjects, "warning",
+                $"Discovery found {notSelected} new mailbox{(notSelected == 1 ? " or OneDrive" : "es and OneDrives")} in tenant {name} that "
+                + $"{(notSelected == 1 ? "is" : "are")} not backed up. Select them on the tenant page, or turn on "
+                + "'Back up newly found mailboxes and OneDrives automatically' there.",
+                new { not_selected = notSelected }, cancellationToken).ConfigureAwait(false);
+        }
         await session.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         var mailboxes = found.Where(o => o.Kind == "mailbox" && o.Protectable).ToList();

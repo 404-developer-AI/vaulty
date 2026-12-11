@@ -197,6 +197,13 @@ All notable changes to this project are documented in this file. The format foll
 - `vaulty vault test-alarm` sends a test message over every alarm channel of a vault and says per channel whether it
   went out or why not. The vault installer sends one before it shows the pairing code; a channel that fails is a
   warning, never a reason to stop the installation.
+- Daily discovery: every connected tenant is searched for new mailboxes and OneDrives once a day, without anyone
+  pressing Discover. An hourly run takes a 24th of the tenants, the longest waiting first, so the Graph load is spread
+  over the day; each discovery is a job of its own and a discovery started by hand counts as that day's. New mailboxes
+  and OneDrives are backed up at once when the tenant protects new objects; otherwise they wait to be selected and
+  raise one alert per tenant (`tenant.new_objects`, also available to webhooks) until someone dismisses it.
+- An empty answer from Microsoft 365 for a tenant that has protected objects fails the discovery instead of marking
+  every mailbox and OneDrive as source deleted.
 
 ### Changed
 
@@ -214,6 +221,12 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- A vault seals its objects again. The storage service's system call filter blocked `capset` and the setuid family,
+  which makes systemd force no-new-privileges on the service; the kernel then withholds the seal helper's file
+  capability, so no object got the immutable flag although the helper held its capability. The filter now blocks the
+  rest of the privileged group only (the service holds no capability, so those calls fail for it anyway). After the
+  update the vault seals every object still waiting at its next start. `vaulty doctor` reports a storage service that
+  runs with no-new-privileges, and the vault raises a critical alarm at start when objects remain unsealed.
 - A host with encrypted disks no longer stops at boot to ask for the recovery passphrase when the TPM refuses the disk
   key. With Secure Boot, Ubuntu measures every kernel module it loads into the TPM; a module loading while the disk key
   was unsealed (dm-crypt and the cipher during the unlock itself, md modules while udev probed the disks) made the TPM

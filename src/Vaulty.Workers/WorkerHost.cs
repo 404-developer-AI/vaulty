@@ -126,6 +126,7 @@ public static class WorkerHost
                     .AddWorkflow<DriveSyncWorkflow>();
                 worker.AddScopedActivities<TenantActivities>()
                     .AddWorkflow<DiscoveryWorkflow>()
+                    .AddWorkflow<DiscoverySweepWorkflow>()
                     .AddWorkflow<TenantHealthWorkflow>();
                 worker.AddScopedActivities<NotificationActivities>()
                     .AddWorkflow<NotificationSweepWorkflow>()
@@ -234,6 +235,8 @@ public sealed class RecurringWorkflows(ITemporalClient client, WorkerSettings se
         }
         await StartAsync("tenant health check", () => client.StartWorkflowAsync((TenantHealthWorkflow w) => w.RunAsync(),
             new WorkflowOptions(TenantHealthWorkflow.Id, TaskQueues.Backup) { CronSchedule = TenantHealthWorkflow.Cron })).ConfigureAwait(false);
+        await StartAsync("daily discovery", () => client.StartWorkflowAsync((DiscoverySweepWorkflow w) => w.RunAsync(),
+            new WorkflowOptions(DiscoverySweepWorkflow.Id, TaskQueues.Backup) { CronSchedule = DiscoverySweepWorkflow.Cron })).ConfigureAwait(false);
         await StartAsync("notification sweep", () => client.StartWorkflowAsync((NotificationSweepWorkflow w) => w.RunAsync(),
             new WorkflowOptions(NotificationSweepWorkflow.Id, TaskQueues.Backup) { CronSchedule = NotificationSweepWorkflow.Cron })).ConfigureAwait(false);
         await StartAsync("host disk watch", () => client.StartWorkflowAsync((HostDiskWatchWorkflow w) => w.RunAsync(),

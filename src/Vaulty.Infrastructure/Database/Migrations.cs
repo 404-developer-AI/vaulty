@@ -280,3 +280,10 @@ public sealed class VaultMovesMigration : SqlMigration
 {
     protected override string ScriptName => "0026_vault_moves";
 }
+
+[DbContext(typeof(VaultyDbContext))]
+[Migration("20261111000027_DiscoverySchedule")]
+public sealed class DiscoveryScheduleMigration : SqlMigration
+{
+    protected override string ScriptName => "0027_discovery_schedule";
+}

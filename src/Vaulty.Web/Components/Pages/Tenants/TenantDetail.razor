@@ -166,6 +166,7 @@ else
                 <div class="d-flex flex-wrap align-center gap-3" style="padding: 0 20px 8px">
                     <MudSwitch T="bool" Value="@_protectNew" ValueChanged="SetProtectNewAsync" Color="Color.Primary" Disabled="@(!_canManagePolicy || _busy)"
                                Label="Back up newly found mailboxes and OneDrives automatically" />
+                    <span class="vy-muted" style="font-size: 0.8125rem">Vaulty looks for new mailboxes and OneDrives once a day.</span>
                     <span class="vy-muted" style="font-size: 0.8125rem">@SelectionSummary</span>
                 </div>
 

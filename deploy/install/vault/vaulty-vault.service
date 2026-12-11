@@ -48,7 +48,11 @@ KeyringMode=private
 LockPersonality=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged
+# Everything in @privileged except capset and the setuid family. systemd itself calls those after it switches to the
+# service user; when the filter blocks them, systemd installs the filter later, and that forces no-new-privileges,
+# which would strip the seal helper of its file capability (every object would stay unsealed). The service holds no
+# capability, so capset and setuid fail for it anyway.
+SystemCallFilter=~@chown @clock @module @raw-io @reboot @swap _sysctl acct bpf chroot fanotify_init fanotify_mark nfsservctl open_by_handle_at pivot_root quotactl quotactl_fd setdomainname sethostname vhangup
 SystemCallErrorNumber=EPERM
 UMask=0077
 LimitCORE=0

@@ -75,6 +75,7 @@ public static class NotificationKinds
     public const string RestoreCompleted = "restore.completed";
     public const string TenantDeletionPending = "tenant.deletion_pending";
     public const string HostDisk = "host.disk";
+    public const string NewObjects = "tenant.new_objects";
 
     public static readonly IReadOnlyList<(string Kind, string Description)> All =
     [
@@ -87,6 +88,7 @@ public static class NotificationKinds
         (RestoreCompleted, "A restore or export finished"),
         (TenantDeletionPending, "Deletion of a tenant was requested"),
         (HostDisk, "A disk of the Vaulty host needs to be enlarged"),
+        (NewObjects, "New mailboxes or drives were found that are not backed up"),
     ];
 
     public static bool Exists(string kind) => All.Any(k => k.Kind == kind);

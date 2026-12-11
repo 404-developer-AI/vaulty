@@ -667,6 +667,14 @@ public static partial class VaultDoctor
         var seal = shell.ReadLink(Paths.Current) is { } current ? VaultPaths.Seal(current) : VaultPaths.SealHelper;
         var capability = await Out("getcap", seal).ConfigureAwait(false);
         if (!capability.Contains("cap_linux_immutable=ep", StringComparison.Ordinal)) findings.Add($"the seal helper {seal} does not hold CAP_LINUX_IMMUTABLE");
+        // A service that runs with no-new-privileges cannot pass the file capability on to the seal helper: every
+        // object would stay unsealed although the helper holds its capability.
+        var pid = await Out("systemctl", "show", "-p", "MainPID", "--value", VaultPaths.Service).ConfigureAwait(false);
+        if (int.TryParse(pid, NumberStyles.None, CultureInfo.InvariantCulture, out var mainPid) && mainPid > 0 &&
+            NoNewPrivileges(await Out("cat", $"/proc/{mainPid.ToString(CultureInfo.InvariantCulture)}/status").ConfigureAwait(false)))
+        {
+            findings.Add($"{VaultPaths.Service} runs with no-new-privileges, so the seal helper cannot set the immutable flag; update the vault to restore its unit file");
+        }
         var sealMode = await Out("stat", "-c", "%U %a", seal).ConfigureAwait(false);
         if (sealMode != "root 755") findings.Add($"the seal helper is {sealMode}, expected root 755");
         var keysMode = await Out("stat", "-c", "%a %U", VaultPaths.KeysConfig).ConfigureAwait(false);
@@ -808,6 +816,10 @@ public static partial class VaultDoctor
 
     [GeneratedRegex(@"(?i)(password|passwd|secret|requirepass|api[_-]?key|access[_-]?key|private[_-]?key)\s*[""']?\s*[:=]\s*[""']?[^\s""',}{]{6,}|-----BEGIN [A-Z ]*PRIVATE KEY")]
     private static partial Regex SecretLike();
+
+    /// <summary>True when a /proc/{pid}/status text says the process runs with no-new-privileges.</summary>
+    public static bool NoNewPrivileges(string status) =>
+        status.Split('\n').Any(l => l.StartsWith("NoNewPrivs:", StringComparison.Ordinal) && l["NoNewPrivs:".Length..].Trim() == "1");
 }
 
 /// <summary>The data groups of a pool and the state of its last scrub, from <c>zpool status -p</c>.</summary>
