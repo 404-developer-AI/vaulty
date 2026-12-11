@@ -228,6 +228,7 @@ public static class CliApp
         {
             units[unit] = (await shell.RunAsync("systemctl", ["is-active", unit], cancellationToken: ct).ConfigureAwait(false)).Output.Trim();
         }
+        var locked = await DiskUnlock.LockedAsync(shell, ct).ConfigureAwait(false);
         var status = new JsonObject
         {
             ["version"] = context.Version,
@@ -239,6 +240,7 @@ public static class CliApp
             ["restart_needed"] = shell.FileExists("/var/run/reboot-required"),
             ["disk"] = (await shell.RunAsync("df", ["-h", "--output=target,used,avail,pcent", "/", Paths.Data, Paths.Staging], cancellationToken: ct).ConfigureAwait(false)).Output.Trim(),
             ["signature_verified"] = context.SignatureVerified,
+            ["locked_disks"] = new JsonArray([.. locked.Select(d => JsonValue.Create(d.MountPoint))]),
         };
         if (Flag(args, "--json"))
         {
@@ -248,9 +250,10 @@ public static class CliApp
         await output.WriteLineAsync($"Vaulty {context.Version} on {context.Answers.Fqdn}{(context.Host.Tpm2 ? "" : "   WARNING: no TPM 2.0, master key bound to the host key only")}").ConfigureAwait(false);
         await output.WriteLineAsync("Key wrapper: software key wrapper (the master key on this host protects the tenant keys)").ConfigureAwait(false);
         foreach (var (unit, state) in units) await output.WriteLineAsync($"  {unit,-32} {state}").ConfigureAwait(false);
+        foreach (var disk in locked) await output.WriteLineAsync($"LOCKED: {DiskUnlock.Advice(disk)}").ConfigureAwait(false);
         if (shell.FileExists("/var/run/reboot-required")) await output.WriteLineAsync("A restart of the host is needed for security updates.").ConfigureAwait(false);
         await output.WriteLineAsync(status["disk"]!.GetValue<string>()).ConfigureAwait(false);
-        return units.All(u => u.Value!.GetValue<string>() == "active") ? 0 : 3;
+        return units.All(u => u.Value!.GetValue<string>() == "active") && locked.Count == 0 ? 0 : 3;
     }
 
     private static async Task<int> DoctorAsync(IHostShell shell, TextWriter output, CancellationToken ct)
@@ -430,6 +433,7 @@ public static class CliApp
             }
             await shell.RunAsync("cryptsetup", ["close", disk.MapperName!], cancellationToken: ct).ConfigureAwait(false);
             await shell.RunAsync("sed", ["-i", $"/{disk.MapperName}/d", "/etc/fstab", "/etc/crypttab"], cancellationToken: ct).ConfigureAwait(false);
+            shell.DeleteDirectory(DiskUnlock.DropInDirectory(disk));
         }
         foreach (var directory in new[] { Paths.Etc, Paths.Lib, Paths.Data }) shell.DeleteDirectory(directory);
         foreach (var user in Paths.ServiceUsers) await shell.RunAsync("userdel", [user], cancellationToken: ct).ConfigureAwait(false);

@@ -5,6 +5,8 @@ PartOf=vaulty.target
 After=network-online.target postgresql.service vaulty-migrate.service vaulty-api.service
 Wants=network-online.target
 Requires=vaulty-migrate.service
+# Never write work files to the system disk when the work space disk is not mounted (for example still locked).
+RequiresMountsFor=/var/lib/vaulty/staging
 
 [Service]
 Type=notify

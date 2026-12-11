@@ -214,6 +214,14 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- A host with encrypted disks no longer stops at boot to ask for the recovery passphrase when the TPM refuses the disk
+  key. With Secure Boot, Ubuntu measures every kernel module it loads into the TPM; a module loading while the disk key
+  was unsealed (dm-crypt and the cipher during the unlock itself, md modules while udev probed the disks) made the TPM
+  refuse it. The unlock now waits for the probing and loads the cipher modules first (a drop-in next to each disk's
+  `systemd-cryptsetup@` unit). A disk the TPM still does not open no longer holds up the boot (`nofail` in
+  `/etc/crypttab`): PostgreSQL and the services that need the disk wait for its mount instead of writing to the system
+  disk, and `vaulty status` (`LOCKED`, `locked_disks` in `--json`) and `vaulty doctor` name the disk with the command to
+  unlock it. Every update brings existing hosts to these rules.
 - The vault could let a second write of one key replace the first when both arrived at the same moment: on Linux, .NET
   moves a file "without overwrite" by checking first and renaming after. The final move of an object is now one
   atomic step in the kernel (renameat2 with RENAME_NOREPLACE, or link where a file system lacks it), so exactly one

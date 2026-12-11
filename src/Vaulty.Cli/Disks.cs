@@ -140,7 +140,9 @@ public static class DiskLayout
     {
         ArgumentNullException.ThrowIfNull(shell);
         var shared = new List<string>();
-        foreach (var requirement in new[] { Postgres, Staging })
+        // An encrypted Vaulty disk that is not mounted is locked, not missing: DiskUnlock reports it.
+        var encrypted = DiskUnlock.InCrypttab(shell);
+        foreach (var requirement in new[] { Postgres, Staging }.Except(encrypted))
         {
             var target = (await shell.RunAsync("findmnt", ["-n", "-o", "TARGET", "-T", requirement.MountPoint], cancellationToken: ct).ConfigureAwait(false)).Output.Trim();
             if (target != requirement.MountPoint) shared.Add($"{requirement.MountPoint} is on the system disk, not on a {requirement.Title} of its own");
@@ -149,4 +151,102 @@ public static class DiskLayout
     }
 
     public static string Gb(long bytes) => $"{(bytes / 1e9).ToString("0.#", CultureInfo.InvariantCulture)} GB";
+}
+
+/// <summary>
+/// The encrypted disks of a Vaulty host at boot. The TPM unlocks them; a disk it cannot unlock never holds up the boot
+/// (nofail): the host starts, the services that need the disk wait for its mount instead of writing to the system disk,
+/// and <c>vaulty status</c> and <c>vaulty doctor</c> say which disk is locked and how to unlock it.
+/// </summary>
+public static class DiskUnlock
+{
+    public const string DropInName = "vaulty-tpm.conf";
+    public const string DropInTemplate = "cryptsetup-tpm.conf";
+    public const string PostgresDropInDirectory = "/etc/systemd/system/postgresql@17-main.service.d";
+    public const string PostgresDropIn = PostgresDropInDirectory + "/vaulty-disks.conf";
+    public const string Crypttab = "/etc/crypttab";
+
+    private const UnixFileMode RwR = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+    private const UnixFileMode Public = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead
+        | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+
+    public static readonly IReadOnlyList<DiskRequirement> Encrypted = [DiskLayout.Postgres, DiskLayout.Staging];
+
+    /// <summary>The unit systemd generates from the disk's crypttab line.</summary>
+    public static string Unit(DiskRequirement disk)
+    {
+        ArgumentNullException.ThrowIfNull(disk);
+        return $"systemd-cryptsetup@{disk.MapperName!.Replace("-", "\\x2d", StringComparison.Ordinal)}.service";
+    }
+
+    public static string DropInDirectory(DiskRequirement disk) => $"{Paths.Units}/{Unit(disk)}.d";
+
+    public static string DropIn(DiskRequirement disk) => $"{DropInDirectory(disk)}/{DropInName}";
+
+    public static string CrypttabLine(string name, string uuid, bool tpm2) => $"{name} UUID={uuid} none luks,discard,nofail{(tpm2 ? ",tpm2-device=auto" : "")}";
+
+    /// <summary>The Vaulty disks that have a line in /etc/crypttab.</summary>
+    public static IReadOnlyList<DiskRequirement> InCrypttab(IHostShell shell)
+    {
+        ArgumentNullException.ThrowIfNull(shell);
+        if (!shell.FileExists(Crypttab)) return [];
+        var lines = shell.ReadFile(Crypttab).Split('\n');
+        return Encrypted.Where(d => lines.Any(l => l.StartsWith(d.MapperName + " ", StringComparison.Ordinal))).ToList();
+    }
+
+    /// <summary>
+    /// Brings a host to the current boot rules, at install and at every update: nofail on the crypttab line of each Vaulty
+    /// disk, the unlock drop-in next to it, and PostgreSQL waiting for its disk. Changes nothing that is already right.
+    /// </summary>
+    public static void Apply(IHostShell shell, string dropIn)
+    {
+        ArgumentNullException.ThrowIfNull(shell);
+        shell.CreateDirectory(PostgresDropInDirectory, Public);
+        shell.WriteFile(PostgresDropIn, string.Join('\n',
+            "# Vaulty: PostgreSQL starts only with its own disk mounted, never on an empty directory of the system disk.",
+            "[Unit]", $"RequiresMountsFor={Paths.Data}", ""), RwR);
+        var disks = InCrypttab(shell);
+        if (disks.Count == 0) return;
+        var text = shell.ReadFile(Crypttab);
+        var updated = string.Join('\n', text.Split('\n').Select(line => disks.Any(d => line.StartsWith(d.MapperName + " ", StringComparison.Ordinal)) ? WithNofail(line) : line));
+        if (updated != text) shell.WriteFile(Crypttab, updated, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        foreach (var disk in disks)
+        {
+            shell.CreateDirectory(DropInDirectory(disk), Public);
+            shell.WriteFile(DropIn(disk), dropIn, RwR);
+        }
+    }
+
+    /// <summary>A crypttab line (name, device, key file, options) with nofail among its options.</summary>
+    public static string WithNofail(string line)
+    {
+        ArgumentNullException.ThrowIfNull(line);
+        var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length < 3) return line;
+        var options = fields.Length > 3 ? fields[3].Split(',').ToList() : [];
+        if (options.Contains("nofail")) return line;
+        options.Add("nofail");
+        return string.Join(' ', fields.Take(3).Append(string.Join(',', options)).Concat(fields.Skip(4)));
+    }
+
+    /// <summary>The encrypted Vaulty disks that are not mounted: the TPM did not unlock them and nobody did by hand.</summary>
+    public static async Task<IReadOnlyList<DiskRequirement>> LockedAsync(IHostShell shell, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(shell);
+        var locked = new List<DiskRequirement>();
+        foreach (var disk in InCrypttab(shell))
+        {
+            var target = (await shell.RunAsync("findmnt", ["-n", "-o", "TARGET", "-T", disk.MountPoint], cancellationToken: ct).ConfigureAwait(false)).Output.Trim();
+            if (target != disk.MountPoint) locked.Add(disk);
+        }
+        return locked;
+    }
+
+    public static string Advice(DiskRequirement disk)
+    {
+        ArgumentNullException.ThrowIfNull(disk);
+        return $"the {disk.Title} ({disk.MapperName}, {disk.MountPoint}) is locked: the TPM did not unlock it at boot. Unlock it with "
+            + $"systemctl start '{Unit(disk)}' (it asks for the LUKS recovery passphrase of the installation report), "
+            + "then run: mount -a && systemctl start postgresql@17-main.service vaulty.target";
+    }
 }

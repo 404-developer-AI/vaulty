@@ -55,6 +55,14 @@ encrypted with LUKS2 (bound to the TPM when there is one; the recovery passphras
 formatted with ext4 and mounted. The installer formats only an empty disk: a disk with partitions or a file system
 is refused, so clear it first (`wipefs -a /dev/sdX`) if everything on it may be erased.
 
+Keep the recovery passphrase of the report in your password manager before you delete the report. With a TPM the
+disks open at boot by themselves. When the TPM does not open one (for example after a change to the Secure Boot keys of
+a virtual machine), the host still starts: PostgreSQL and the services that need the disk wait, and `vaulty status`
+and `vaulty doctor` name the locked disk with the command to unlock it with the passphrase. Ubuntu measures every
+kernel module it loads into the TPM; so the probing of the disks finishes and the cipher modules are loaded before the
+TPM is asked for a disk key (a drop-in next to each disk's `systemd-cryptsetup@` unit, which every update brings up
+to date).
+
 Vaulty watches the three disks every five minutes: a warning from 70 % used, a critical alert from 85 %, and a
 warning when, at the growth of the last 30 days, a disk is full within 60 days. The alerts appear in the web
 interface and go out by mail and webhook (event `host.disk`); `vaulty doctor` shows the same.
@@ -78,7 +86,7 @@ stopped for as long as the database copy takes):
    rsync -aHAX /srv/vaulty-data/ /mnt/vaulty-data/
    umount /mnt/vaulty-data
    mv /srv/vaulty-data /srv/vaulty-data.old && mkdir -m 0755 /srv/vaulty-data
-   echo "vaulty-data UUID=$(blkid -s UUID -o value /dev/sdb) none luks,discard" >> /etc/crypttab
+   echo "vaulty-data UUID=$(blkid -s UUID -o value /dev/sdb) none luks,discard,nofail" >> /etc/crypttab
    echo "/dev/mapper/vaulty-data /srv/vaulty-data ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
    mount /srv/vaulty-data
    ```
@@ -89,7 +97,7 @@ stopped for as long as the database copy takes):
    cryptsetup luksFormat --type luks2 --label vaulty-staging /dev/sdc   # the same passphrase is fine
    cryptsetup open /dev/sdc vaulty-staging
    mkfs.ext4 -q -L vaulty-staging /dev/mapper/vaulty-staging
-   echo "vaulty-staging UUID=$(blkid -s UUID -o value /dev/sdc) none luks,discard" >> /etc/crypttab
+   echo "vaulty-staging UUID=$(blkid -s UUID -o value /dev/sdc) none luks,discard,nofail" >> /etc/crypttab
    echo "/dev/mapper/vaulty-staging /var/lib/vaulty/staging ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
    mount /var/lib/vaulty/staging && chgrp vaulty /var/lib/vaulty/staging && chmod 0770 /var/lib/vaulty/staging
    ```

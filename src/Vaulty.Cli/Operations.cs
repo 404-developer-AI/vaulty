@@ -243,6 +243,10 @@ public static partial class Doctor
         {
             lines.Add((true, $"the disks could not be checked: {ex.Message}"));
         }
+        foreach (var locked in await DiskUnlock.LockedAsync(shell, ct).ConfigureAwait(false))
+        {
+            lines.Add((true, $"disk: {DiskUnlock.Advice(locked)}"));
+        }
         foreach (var shared in await DiskLayout.SharedWithSystemAsync(shell, ct).ConfigureAwait(false))
         {
             lines.Add((true, $"disk layout: {shared}. {DiskLayout.MigrationHint}"));

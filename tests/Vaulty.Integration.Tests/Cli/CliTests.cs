@@ -571,7 +571,17 @@ public sealed class CliTests
             Assert.Contains($"mkfs.ext4 -q -L {name} /dev/mapper/{name}", lines);
             Assert.Contains($"mount {mount}", lines);
             Assert.Contains($"/dev/mapper/{name} {mount} ext4 defaults,noatime,nofail 0 2", install.Files["/etc/fstab"], StringComparison.Ordinal);
-            Assert.Contains($"{name} UUID=", install.Files["/etc/crypttab"], StringComparison.Ordinal);
+            Assert.Matches($@"(?m)^{name} UUID=\S+ none luks,discard,nofail$", install.Files[DiskUnlock.Crypttab]);
+        }
+        // The TPM unlock waits for the probing and the cipher modules; PostgreSQL and the services wait for their disks.
+        var dropIn = File.ReadAllText(Path.Combine(FakeHost.Repository, "deploy", "install", "systemd", DiskUnlock.DropInTemplate));
+        Assert.Contains("ExecStartPre=-/usr/sbin/modprobe dm_crypt", dropIn, StringComparison.Ordinal);
+        Assert.Equal(dropIn, install.Files["/etc/systemd/system/systemd-cryptsetup@vaulty\\x2ddata.service.d/vaulty-tpm.conf"]);
+        Assert.Equal(dropIn, install.Files["/etc/systemd/system/systemd-cryptsetup@vaulty\\x2dstaging.service.d/vaulty-tpm.conf"]);
+        Assert.Contains($"RequiresMountsFor={Paths.Data}", install.Files[DiskUnlock.PostgresDropIn], StringComparison.Ordinal);
+        foreach (var unit in new[] { "vaulty-api.service", "vaulty-web.service", "vaulty-gc.service", "vaulty-worker@.service" })
+        {
+            Assert.Contains($"RequiresMountsFor={Paths.Staging}", install.Files[$"{Paths.Units}/{unit}"], StringComparison.Ordinal);
         }
         // One passphrase for both, so the report holds one recovery line.
         var passphrases = install.Commands.Where(c => c.File == "cryptsetup" && c.Args[0] == "luksFormat").Select(c => c.Input).Distinct().ToList();
@@ -588,6 +598,7 @@ public sealed class CliTests
         Assert.Contains("cryptsetup close vaulty-staging", host.CommandLines);
         Assert.DoesNotContain(Paths.Command, host.Links.Keys);
         Assert.Contains("cryptsetup close vaulty-data", host.CommandLines);
+        Assert.DoesNotContain(host.Files.Keys, f => f.Contains("systemd-cryptsetup@", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -607,6 +618,7 @@ public sealed class CliTests
 
         // A host installed before 0.2.0 on one disk: a finding with the way to three disks.
         disks = "";
+        host.Files.Remove(DiskUnlock.Crypttab);
         host.MountPoints.Remove(Paths.Data);
         host.MountPoints.Remove(Paths.Staging);
         findings = await Doctor.CheckAsync(host, 2, CancellationToken.None);
@@ -615,9 +627,52 @@ public sealed class CliTests
     }
 
     [Fact]
+    public async Task A_disk_the_tpm_does_not_unlock_never_holds_up_the_boot_and_status_and_doctor_say_how_to_unlock_it()
+    {
+        // A host installed before this rule: crypttab without nofail, no unlock drop-ins.
+        var host = await InstalledAsync();
+        host.Files[DiskUnlock.Crypttab] = "# keep\nvaulty-data UUID=aaaa none luks,discard,tpm2-device=auto\nvaulty-staging UUID=bbbb none luks,discard,tpm2-device=auto\n";
+        foreach (var disk in DiskUnlock.Encrypted) host.Files.Remove(DiskUnlock.DropIn(disk));
+        host.Files.Remove(DiskUnlock.PostgresDropIn);
+        using var log = new StringWriter();
+        Assert.Equal(0, await new Updater(host, log) { HealthTimeout = TimeSpan.Zero }.UpdateAsync(FakeHost.NextRelease, null, false, false));
+        Assert.Equal("# keep\nvaulty-data UUID=aaaa none luks,discard,tpm2-device=auto,nofail\nvaulty-staging UUID=bbbb none luks,discard,tpm2-device=auto,nofail\n",
+            host.Files[DiskUnlock.Crypttab]);
+        foreach (var disk in DiskUnlock.Encrypted) Assert.Contains("udevadm settle", host.Files[DiskUnlock.DropIn(disk)], StringComparison.Ordinal);
+        Assert.Contains($"RequiresMountsFor={Paths.Data}", host.Files[DiskUnlock.PostgresDropIn], StringComparison.Ordinal);
+
+        using var unlocked = new StringWriter();
+        Assert.Equal(0, await CliApp.RunAsync(["status"], host, unlocked, TextWriter.Null, checkRoot: false));
+        Assert.DoesNotContain("LOCKED", unlocked.ToString(), StringComparison.Ordinal);
+
+        // The TPM did not unlock the PostgreSQL disk at boot: not "on the system disk", but locked, with the way to unlock it.
+        host.MountPoints.Remove(Paths.Data);
+        using var output = new StringWriter();
+        Assert.Equal(3, await CliApp.RunAsync(["status"], host, output, TextWriter.Null, checkRoot: false));
+        Assert.Contains("LOCKED: the PostgreSQL disk (vaulty-data, /srv/vaulty-data) is locked", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("systemctl start 'systemd-cryptsetup@vaulty\\x2ddata.service'", output.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("vaulty-staging,", output.ToString(), StringComparison.Ordinal);
+        using var json = new StringWriter();
+        await CliApp.RunAsync(["status", "--json"], host, json, TextWriter.Null, checkRoot: false);
+        using var parsed = JsonDocument.Parse(json.ToString());
+        Assert.Equal(Paths.Data, Assert.Single(parsed.RootElement.GetProperty("locked_disks").EnumerateArray()).GetString());
+        var findings = await Doctor.CheckAsync(host, 2, CancellationToken.None);
+        Assert.Contains(findings, f => f.StartsWith("disk: the PostgreSQL disk (vaulty-data, /srv/vaulty-data) is locked", StringComparison.Ordinal));
+        Assert.DoesNotContain(findings, f => f.Contains("is on the system disk", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("vaulty-data UUID=1 none luks,discard", "vaulty-data UUID=1 none luks,discard,nofail")]
+    [InlineData("vaulty-data UUID=1 none luks,discard,nofail,tpm2-device=auto", "vaulty-data UUID=1 none luks,discard,nofail,tpm2-device=auto")]
+    [InlineData("vaulty-data   UUID=1\tnone", "vaulty-data UUID=1 none nofail")]
+    [InlineData("vaulty-data", "vaulty-data")]
+    public void A_crypttab_line_gets_nofail_once(string line, string expected) => Assert.Equal(expected, DiskUnlock.WithNofail(line));
+
+    [Fact]
     public async Task An_update_of_a_host_on_one_disk_works_and_warns_with_the_way_to_three_disks()
     {
         var host = await InstalledAsync();
+        host.Files.Remove(DiskUnlock.Crypttab);
         host.MountPoints.Remove(Paths.Data);
         host.MountPoints.Remove(Paths.Staging);
         using var log = new StringWriter();

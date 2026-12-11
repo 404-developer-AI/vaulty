@@ -370,7 +370,7 @@ public static class InstallSteps
             await c.Shell.RunAsync("cryptsetup", ["open", "--key-file", "-", device, name], c.Secrets.LuksPassphrase, cancellationToken: ct).ConfigureAwait(false);
             target = $"/dev/mapper/{name}";
             var uuid = (await c.Shell.RunCheckedAsync("blkid", ["-s", "UUID", "-o", "value", device], cancellationToken: ct).ConfigureAwait(false)).Trim();
-            c.Shell.WriteFile("/etc/crypttab", Upsert(c, "/etc/crypttab", name + " ", $"{name} UUID={uuid} none luks,discard{(c.Host.Tpm2 ? ",tpm2-device=auto" : "")}"), Rw);
+            c.Shell.WriteFile(DiskUnlock.Crypttab, Upsert(c, DiskUnlock.Crypttab, name + " ", DiskUnlock.CrypttabLine(name, uuid, c.Host.Tpm2)), Rw);
         }
         if (!(await c.Shell.RunAsync("blkid", [target], cancellationToken: ct).ConfigureAwait(false)).Succeeded)
         {
@@ -617,6 +617,7 @@ public static class InstallSteps
             var template = Paths.Join(releaseDirectory, "templates", "systemd", unit);
             c.Shell.WriteFile(Paths.Join(Paths.Units, unit), Templates.Render(c.Shell.ReadFile(template), c.Values, unit), RwR);
         }
+        DiskUnlock.Apply(c.Shell, c.Shell.ReadFile(Paths.Join(releaseDirectory, "templates", "systemd", DiskUnlock.DropInTemplate)));
         c.Shell.WriteFile(Paths.Config, ConfigJson(c), Rw | UnixFileMode.GroupRead);
         await c.Shell.RunCheckedAsync("chgrp", ["vaulty", Paths.Config], cancellationToken: ct).ConfigureAwait(false);
         await c.Shell.SystemctlAsync("daemon-reload").ConfigureAwait(false);
