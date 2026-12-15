@@ -122,7 +122,7 @@ else
             <StatTile Label="Protected" Tone="@Protection.CssClass(health.Status)"
                       Value="@($"{StatusText.Number(health.Counts.GetValueOrDefault(ProtectionStatus.Protected))} of {StatusText.Number(health.Counts.Where(c => c.Key != ProtectionStatus.Excluded).Sum(c => c.Value))}")"
                       Caption="@(health.Counts.Count == 0 ? "None yet" : Vaulty.Infrastructure.Notifications.DigestMail.Counts(health.Counts))" />
-            <StatTile Label="Oldest latest snapshot" Value="@(health.OldestLatestSnapshotAt is { } oldest ? $"{Protection.Age(Clock.GetUtcNow() - oldest)} ago" : "None yet")"
+            <StatTile Label="Least recent backup" Value="@(health.OldestLatestSnapshotAt is { } oldest ? $"{Protection.Age(Clock.GetUtcNow() - oldest)} ago" : "None yet")"
                       Caption="@(health.OldestLatestSnapshotAt is { } o2 ? Time.Absolute(o2) : "No snapshot yet")" />
             <StatTile Label="Last verification" Value="@(health.LastVerificationAt is { } v ? Time.Relative(v) : "Not run yet")"
                       Caption="@(health.LastVerificationAt is null ? "Runs on schedule" : StatusText.Plural(health.LastVerificationFailures ?? 0, "problem") + " found")"
@@ -203,11 +203,11 @@ else
                                 <MudTd>
                                     @if (_canBrowse)
                                     {
-                                        <a href="@($"/objects/{context.Id}")" class="vy-cell-main">@context.DisplayName</a>
+                                        <a href="@($"/objects/{context.Id}")" class="vy-cell-main">@ObjectLabels.WithoutAddress(context.DisplayName, Upn(context))</a>
                                     }
                                     else
                                     {
-                                        <span class="vy-cell-main">@context.DisplayName</span>
+                                        <span class="vy-cell-main">@ObjectLabels.WithoutAddress(context.DisplayName, Upn(context))</span>
                                     }
                                     @if (Upn(context) is { } upn && !upn.Equals(context.DisplayName, StringComparison.OrdinalIgnoreCase))
                                     {
@@ -240,7 +240,7 @@ else
                                                 <span class="vy-status neutral" title="Not selected for backup">Excluded</span>
                                                 @if (context.DataRemovedFrom(_retentionDays) is { } removed)
                                                 {
-                                                    <span class="vy-state-reason" title="Every snapshot ends with its retention; the data goes once its Object Lock has ended. Select it again to keep backing it up.">
+                                                    <span class="vy-state-reason" title="Every snapshot ends with its retention; the data goes once its retention lock has ended. Select it again to keep backing it up.">
                                                         Data removed from @Time.Absolute(removed)
                                                     </span>
                                                 }

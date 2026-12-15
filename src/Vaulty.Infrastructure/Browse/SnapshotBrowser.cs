@@ -14,7 +14,7 @@ using Vaulty.Repository.Format;
 namespace Vaulty.Infrastructure.Browse;
 
 public sealed record ObjectHeader(Guid Id, Guid TenantId, Guid CustomerId, string CustomerName, string TenantName, string Kind, string? SubKind,
-    string DisplayName, string State);
+    string DisplayName, string State, string? Address = null);
 
 public sealed record SnapshotSummary(Guid Id, long Sequence, string State, DateTimeOffset StartedAt, DateTimeOffset? CommittedAt,
     IReadOnlyDictionary<string, long> Counts, int Exceptions, DateTimeOffset? VerifiedAt);
@@ -68,7 +68,8 @@ public sealed class SnapshotBrowser(NpgsqlDataSource dataSource, TenantKeyProvid
         await using var session = await OrganizationSession.BeginAsync(dataSource, access, cancellationToken).ConfigureAwait(false);
         var header = await session.Connection.QuerySingleOrDefaultAsync<ObjectHeader>(new CommandDefinition(
             """
-            SELECT o.id, o.tenant_id, c.id AS customer_id, c.name AS customer_name, t.display_name AS tenant_name, o.kind, o.sub_kind, o.display_name, o.state
+            SELECT o.id, o.tenant_id, c.id AS customer_id, c.name AS customer_name, t.display_name AS tenant_name, o.kind, o.sub_kind, o.display_name, o.state,
+                   o.source_details ->> 'upn' AS address
               FROM vaulty.protected_objects o JOIN vaulty.tenants t ON t.id = o.tenant_id JOIN vaulty.customers c ON c.id = t.customer_id
              WHERE o.id = @objectId
             """, new { objectId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);

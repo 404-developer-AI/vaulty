@@ -8,7 +8,7 @@
 
 <PageHeader Title="Audit log" Lede="Every sign-in, role change, confirmation and administrative action, newest first. Entries cannot be changed or removed." />
 
-<DataTable T="AuditRow" Items="_rows" Loading="_loading" Noun="entries" SearchPlaceholder="Search who, action or target"
+<DataTable T="AuditRow" Items="_rows" Loading="_loading" Noun="entries" NounOne="entry" SearchPlaceholder="Search who, action or target"
            SearchFilter="@((r, q) => DataTable<AuditRow>.Matches(q, Label(r.Actor), r.Action, Label(r.Target), r.Details))">
     <HeaderContent>
         <MudTh>Time</MudTh>

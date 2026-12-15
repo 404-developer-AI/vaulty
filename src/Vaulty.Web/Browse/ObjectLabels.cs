@@ -52,6 +52,18 @@ public static class ObjectLabels
         return count == 1 ? word : word + "s";
     }
 
+    /// <summary>
+    /// A protected object's name without its address in brackets, for a place that shows the address on its own line:
+    /// "Bram Janssens (bram@example.com)" with the address below it becomes "Bram Janssens". Other names stay as they are.
+    /// </summary>
+    public static string WithoutAddress(string name, string? address)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        if (string.IsNullOrEmpty(address)) return name;
+        var suffix = $" ({address})";
+        return name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) ? name[..^suffix.Length] : name;
+    }
+
     /// <summary>Why an item is missing from a snapshot, in plain words.</summary>
     public static string ExceptionReason(string code) => code switch
     {
@@ -75,11 +87,13 @@ public static class ObjectLabels
         _ => "Vaulty tries again once a day; the next snapshot shows whether it worked.",
     };
 
+    /// <summary>A size in binary units, the same on every page: storage, backup data, jobs and items.</summary>
     public static string Size(long bytes) => bytes switch
     {
         < 1024 => $"{bytes} B",
-        < 1024 * 1024 => $"{bytes / 1024.0:F0} KB",
-        < 1024L * 1024 * 1024 => $"{bytes / 1024.0 / 1024:F1} MB",
-        _ => $"{bytes / 1024.0 / 1024 / 1024:F1} GB",
+        < 1L << 20 => (bytes / 1024.0).ToString("0", CultureInfo.InvariantCulture) + " KiB",
+        < 1L << 30 => (bytes / (double)(1L << 20)).ToString("0.0", CultureInfo.InvariantCulture) + " MiB",
+        < 1L << 40 => (bytes / (double)(1L << 30)).ToString("0.0", CultureInfo.InvariantCulture) + " GiB",
+        _ => (bytes / (double)(1L << 40)).ToString("0.0", CultureInfo.InvariantCulture) + " TiB",
     };
 }

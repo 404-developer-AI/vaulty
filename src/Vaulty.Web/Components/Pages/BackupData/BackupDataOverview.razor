@@ -76,7 +76,7 @@
     private bool _onlyStopped;
 
     private string Lede => _objectLock
-        ? "What is stored per tenant, and which protected objects are still backed up. The storage is immutable: backup data of stopped backups can be deleted once its Object Lock ends."
+        ? "What is stored per tenant, and which protected objects are still backed up. The storage is immutable: backup data of stopped backups can be deleted once its retention lock ends (Object Lock in a bucket, the retention claims on a vault)."
         : "What is stored per tenant, and which protected objects are still backed up. The storage is deletable: backup data of stopped backups can be deleted at once or from a date you choose.";
 
     private static int Stopped(BackupDataTenant t) => Math.Max(0, t.Objects - t.BackedUp);

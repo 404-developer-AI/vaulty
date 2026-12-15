@@ -33,14 +33,14 @@ else if (_object is null)
 else
 {
     var latest = _snapshots.FirstOrDefault();
-    <PageHeader Title="@_object.DisplayName" Crumbs="@_crumbs">
+    <PageHeader Title="@ObjectLabels.WithoutAddress(_object.DisplayName, _object.Address)" Crumbs="@_crumbs">
         <Status>
             @if (_status is { } s)
             {
                 <StatusChip Status="s.Status" Reason="@s.Reason" Text="@(s.Status == ProtectionStatus.Partial ? $"Partial: {s.Missing} missing" : null)" />
             }
         </Status>
-        <LedeContent>@ObjectLabels.Kind(_object.Kind, _object.SubKind) · @_object.CustomerName · @_object.TenantName</LedeContent>
+        <LedeContent>@ObjectLabels.Kind(_object.Kind, _object.SubKind)@(string.IsNullOrEmpty(_object.Address) ? "" : $" · {_object.Address}") · @_object.CustomerName · @_object.TenantName</LedeContent>
         <Actions>
             @if (_canRun && _object.State == "active")
             {
@@ -230,7 +230,7 @@ else
             new("Customers", "/customers"),
             new(_object.CustomerName, $"/customers/{_object.CustomerId}"),
             new(_object.TenantName, $"/tenants/{_object.TenantId}"),
-            new(_object.DisplayName),
+            new(ObjectLabels.WithoutAddress(_object.DisplayName, _object.Address)),
         ];
     }
 

@@ -238,6 +238,14 @@ All notable changes to this project are documented in this file. The format foll
 - The Verified column of a protected object's snapshots no longer says "Not yet" for snapshots that will never be opened
   on their own: the latest one shows "Next verification", older ones "Not opened", with an explanation. The restore
   wizard says the same.
+- Sizes are written in binary units on every page (KiB, MiB, GiB, TiB): backup data, jobs, items and the vaults agree.
+- The backup data pages speak of the retention lock of the data, which is Object Lock in a bucket and the retention
+  claims on a vault, instead of Object Lock alone.
+- The storage page shows its times, the vault events included, in the display time zone like every other page.
+- Where the address of a mailbox or OneDrive has a line of its own (the protected objects of a tenant, the page of a
+  protected object), its name is shown without the address in brackets.
+- Counts read in the singular when there is one ("1 customer", "1 tenant"); the tenant tile "Oldest latest snapshot" is
+  now "Least recent backup".
 
 ### Fixed
 

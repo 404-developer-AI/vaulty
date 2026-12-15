@@ -33,7 +33,7 @@ else
     <PageHeader Title="@_tenant.TenantName" Crumbs="@([new Crumb("Backup data", "/backup-data"), new Crumb(_tenant.TenantName)])"
                 Lede="@($"{_tenant.CustomerCode} {_tenant.CustomerName} · {ObjectLabels.Size(_tenant.StoredBytes)} stored")">
         <Status>
-            <span class="vy-status @(_objectLock ? "succeeded" : "neutral")" title="@(_objectLock ? "Stored with Object Lock: cannot be changed or deleted before the lock ends." : "Stored without Object Lock: can be deleted from this page.")">
+            <span class="vy-status @(_objectLock ? "succeeded" : "neutral")" title="@(_objectLock ? "Stored immutably: cannot be changed or deleted before its retention lock ends." : "Stored without a retention lock: can be deleted from this page.")">
                 @(_objectLock ? "Immutable storage" : "Deletable storage")
             </span>
         </Status>
@@ -56,7 +56,7 @@ else
 
     @if (_objectLock)
     {
-        <Notice Tone="info">The storage is immutable. Backup data can be deleted from the moment its Object Lock ends; you can choose that date now.</Notice>
+        <Notice Tone="info">The storage is immutable. Backup data can be deleted from the moment its retention lock ends; you can choose that date now.</Notice>
     }
 
     <Section Flush="true">

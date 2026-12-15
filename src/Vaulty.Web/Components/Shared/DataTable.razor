@@ -76,6 +76,11 @@
     [Parameter] public EventCallback OnRetry { get; set; }
     /// <summary>Plural noun for counts and messages: "customers", "protected objects".</summary>
     [Parameter] public string Noun { get; set; } = "items";
+
+    /// <summary>The noun for exactly one row ("1 customer"); without it the plural is used.</summary>
+    [Parameter] public string? NounOne { get; set; }
+
+    private string NounFor(long count) => count != 1 ? Noun : NounOne ?? (Noun == "items" ? "item" : Noun);
     [Parameter] public EventCallback<T> OnRowClick { get; set; }
     [Parameter] public Func<T, bool>? Selected { get; set; }
     [Parameter] public string? TableClass { get; set; }
@@ -93,7 +98,7 @@
         {
             var all = Items?.Count() ?? 0;
             var shown = Visible.Count();
-            return shown == all ? $"{N(all)} {Noun}" : $"{N(shown)} of {N(all)} {Noun}";
+            return shown == all ? $"{N(all)} {NounFor(all)}" : $"{N(shown)} of {N(all)} {NounFor(all)}";
         }
     }
 

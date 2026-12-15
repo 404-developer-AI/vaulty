@@ -303,10 +303,5 @@
         : span.TotalDays < 1 ? $"{(int)span.TotalHours} h {span.Minutes} min"
         : $"{(int)span.TotalDays} d {span.Hours} h";
 
-    private static string Bytes(long bytes) => bytes switch
-    {
-        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.0} GB",
-        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MB",
-        _ => $"{bytes / 1024.0:0} KB",
-    };
+    private static string Bytes(long bytes) => Vaulty.Web.Browse.ObjectLabels.Size(bytes);
 }

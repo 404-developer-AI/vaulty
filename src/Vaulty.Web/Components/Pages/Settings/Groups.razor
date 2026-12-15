@@ -111,7 +111,7 @@
     private async Task DeleteAsync(GroupRow group)
     {
         if (!await Dialogs.ConfirmAsync($"Delete the group {group.Name}?",
-                $"Its {group.Members.Count} user(s) no longer see the customers of this group, unless another group of theirs includes them.", "Delete group",
+                $"Its {group.Members.Count} {(group.Members.Count == 1 ? "user" : "users")} no longer see the customers of this group, unless another group of theirs includes them.", "Delete group",
                 danger: true, stepUp: !VaultyWebSetup.HasFreshStepUp((await AuthenticationState).User, Clock)))
         {
             return;

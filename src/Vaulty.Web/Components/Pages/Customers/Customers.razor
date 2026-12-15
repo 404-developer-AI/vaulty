@@ -21,7 +21,7 @@
     </Actions>
 </PageHeader>
 
-<DataTable T="Row" Items="_rows" Loading="_loading" Error="@_error" OnRetry="LoadAsync" Noun="customers" SearchPlaceholder="Search code, name or tag"
+<DataTable T="Row" Items="_rows" Loading="_loading" Error="@_error" OnRetry="LoadAsync" Noun="customers" NounOne="customer" SearchPlaceholder="Search code, name or tag"
            SearchFilter="@((r, q) => DataTable<Row>.Matches(q, r.Customer.Code, r.Customer.Name, string.Join(' ', r.Customer.Tags)))"
            Filter="@(r => _status is null || r.Status == _status)" FiltersActive="@(_status is not null)" OnClearFilters="@(() => _status = null)"
            OnRowClick="@(r => Navigation.NavigateTo($"/customers/{r.Customer.Id}"))">
