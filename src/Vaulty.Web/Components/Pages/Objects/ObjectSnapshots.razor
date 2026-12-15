@@ -138,9 +138,15 @@ else
                                         {
                                             <span title="Re-read from storage and matched its hashes"><MudIcon Icon="@Icons.Material.Outlined.VerifiedUser" Style="font-size: 16px; vertical-align: -3px; color: var(--vy-primary)" /> @Time.Relative(v)</span>
                                         }
+                                        else if (ReferenceEquals(snapshot, _snapshots[0]))
+                                        {
+                                            @* The daily verification opens the latest snapshot of every protected object. *@
+                                            <span class="vy-muted" title="The daily verification opens the latest snapshot; this one is next.">Next verification</span>
+                                        }
                                         else
                                         {
-                                            <span class="vy-muted">Not yet</span>
+                                            @* A newer snapshot came first: this one is not opened on its own, its data is re-read with the packs it shares. *@
+                                            <span class="vy-muted" title="Only the latest snapshot of a protected object is opened by the daily verification. The stored data of this snapshot is still re-read over time, pack by pack.">Not opened</span>
                                         }
                                     </td>
                                         break;

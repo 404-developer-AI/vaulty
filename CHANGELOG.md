@@ -215,6 +215,10 @@ All notable changes to this project are documented in this file. The format foll
   that line on the vault's console without echo, replaces SMTP (a webhook stays) and sends a test alarm. A new vault can
   choose it in its answers file (`alarms.microsoft365: yes`). `vaulty doctor` warns 30 days before its certificate
   expires.
+- Every role on every vault is tested once a day by itself, as Test every vault does on the storage page, which now
+  shows the outcome. A failed check (a vault out of reach, or a role that may do more than it should, such as a worker
+  that can delete) raises one critical alert until a test passes; a test by hand counts too. The outcome is kept apart
+  from the storage settings, so a vault that is briefly out of reach never stops backups from being planned.
 
 ### Changed
 
@@ -231,6 +235,9 @@ All notable changes to this project are documented in this file. The format foll
   paired vault, instead of one certificate.
 - A backup job shows, next to what its snapshot holds, how many items the run found new or changed and how many were
   removed at the source since the previous snapshot. The counts of the snapshot itself stay what it holds.
+- The Verified column of a protected object's snapshots no longer says "Not yet" for snapshots that will never be opened
+  on their own: the latest one shows "Next verification", older ones "Not opened", with an explanation. The restore
+  wizard says the same.
 
 ### Fixed
 

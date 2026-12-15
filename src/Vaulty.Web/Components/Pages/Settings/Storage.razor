@@ -5,6 +5,7 @@
 @inject PlatformSettings Settings
 @inject StorageSetupAssistant Assistant
 @inject VaultSetup Vaults
+@inject VaultDailyTest DailyTest
 @inject VaultPlacement Placement
 @inject VaultMoves Moves
 @inject ISecretStore Secrets
@@ -84,6 +85,23 @@
             <MudButton Class="ml-2" Variant="Variant.Outlined" Disabled="_busy" OnClick="TestAsync">Test every vault</MudButton>
             <MudButton Class="ml-2" Variant="Variant.Text" Disabled="_busy" OnClick="LoadCapacitiesAsync">Refresh</MudButton>
         </div>
+        <p class="vy-muted mt-2 mb-0" style="font-size: 0.8125rem">
+            @if (_dailyTest is { } daily)
+            {
+                @if (daily.Passed)
+                {
+                    <text>Vaulty tests every vault by itself once a day. Last test @DailyTime(daily.TestedAt): every check passed.</text>
+                }
+                else
+                {
+                    <span style="color: var(--vy-error-text)">Vaulty tests every vault by itself once a day. The last test, @DailyTime(daily.TestedAt), failed @daily.Failed.Count @(daily.Failed.Count == 1 ? "check" : "checks"): @string.Join("; ", daily.Failed.Select(c => c.Name)). A critical alert is open until a test passes.</span>
+                }
+            }
+            else
+            {
+                <text>Vaulty tests every vault by itself once a day; the first test runs within an hour.</text>
+            }
+        </p>
         @if (paired.LastTest is { } vaultTest)
         {
             <MudSimpleTable Dense="true" Elevation="0" Class="mt-3">
@@ -557,6 +575,7 @@ else if (_settings is { } current)
     [CascadingParameter] private Task<AuthenticationState> AuthenticationState { get; set; } = default!;
 
     private StorageSettings? _settings;
+    private VaultDailyTestState? _dailyTest;
     private string _region = "eu-central-1";
     private string? _prefix;
     private string? _adminKeyId;
@@ -842,12 +861,15 @@ else if (_settings is { } current)
         _actor = $"user:{VaultyWebSetup.UserId((await AuthenticationState).User)}";
         _organizationId = VaultyWebSetup.OrganizationId((await AuthenticationState).User) ?? Guid.Empty;
         _settings = await Settings.GetAsync<StorageSettings>(StorageSettings.SettingKey);
+        _dailyTest = await Settings.GetAsync<VaultDailyTestState>(VaultDailyTestState.SettingKey);
         if (_settings is not null) (_region, _objectLock) = (_settings.Region, _settings.ObjectLock);
         if (_settings is { IsVault: true } && string.IsNullOrEmpty(_settings.Region)) _region = "eu-central-1";
         if (_settings is { IsVault: true } vaults) _selectedVault = vaults.AllVaults[0].Id;
         await LoadCapacitiesAsync();
         await LoadOverviewAsync();
     }
+
+    private static string DailyTime(DateTimeOffset at) => at.ToString("d MMM yyyy, HH:mm", System.Globalization.CultureInfo.InvariantCulture) + " UTC";
 
     private async Task<bool> ConfirmedAsync()
     {
@@ -945,6 +967,8 @@ else if (_settings is { } current)
             {
                 _settings = _settings with { LastTest = await Vaults.TestAsync(_settings) };
                 await Settings.SetAsync(StorageSettings.SettingKey, _settings, _actor);
+                // A test by hand is also the latest test: it settles or raises the alert of the daily test.
+                _dailyTest = await DailyTest.RecordAsync(_settings.LastTest!);
                 await LoadCapacitiesAsync();
                 await LoadOverviewAsync();
             }
