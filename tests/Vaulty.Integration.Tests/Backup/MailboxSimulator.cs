@@ -56,6 +56,9 @@ internal sealed class MailboxSimulator : IDisposable
     public HashSet<string> FailingExports { get; } = new(StringComparer.Ordinal);
     public bool MimeAlsoFails { get; set; } = true;
 
+    /// <summary>Items a folder reports in its total on top of the ones it holds: the source count and the snapshot then differ.</summary>
+    public Dictionary<string, int> ExtraReportedItems { get; } = new(StringComparer.Ordinal);
+
     /// <summary>Every n-th request is answered with 429 and Retry-After: 1 (0 = never).</summary>
     public int ThrottleEvery { get; set; }
     public int Throttled { get; private set; }
@@ -197,7 +200,7 @@ internal sealed class MailboxSimulator : IDisposable
                 ["value"] = new JsonArray(Folders.Select(f => (JsonNode)new JsonObject
                 {
                     ["id"] = f.Id, ["displayName"] = f.Name, ["parentFolderId"] = RootFolderId, ["type"] = f.Type, ["wellKnownName"] = f.WellKnownName,
-                    ["totalItemCount"] = CountIn(f.Id), ["childFolderCount"] = 0,
+                    ["totalItemCount"] = CountIn(f.Id) + ExtraReportedItems.GetValueOrDefault(f.Id), ["childFolderCount"] = 0,
                 }).Concat(CreatedFolders.Where(c => c.MailboxId == Uri.UnescapeDataString(request.Path.Split('/')[5])).Select(c => (JsonNode)new JsonObject
                 {
                     ["id"] = c.Id, ["displayName"] = c.Name, ["parentFolderId"] = c.ParentId, ["type"] = c.Type, ["totalItemCount"] = 0, ["childFolderCount"] = 0,

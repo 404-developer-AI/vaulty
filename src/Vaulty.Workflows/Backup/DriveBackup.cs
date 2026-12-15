@@ -263,7 +263,7 @@ public sealed class DriveActivities(NpgsqlDataSource dataSource, GraphServices g
         var writer = new RepositoryWriter(objectStore, repositoryKeys, index, new RepositoryWriterOptions { LockUntil = policy.LockUntil(clock.GetUtcNow()) });
         var result = await store.CommitAsync(input.Target, repositoryKeys, writer, new RepositoryReader(objectStore, repositoryKeys, index), [],
             policy.LockUntil(clock.GetUtcNow()), TimeSpan.FromMinutes(policy.FrequencyMinutes), ct);
-        return new BackupOutcome(result.Counts, result.Partial, result.Exceptions.Count);
+        return new BackupOutcome(result.JobCounts, result.Partial, result.Exceptions.Count);
     }
 
     [Activity("DriveFail")]

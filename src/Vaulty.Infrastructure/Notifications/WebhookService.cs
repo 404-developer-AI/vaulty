@@ -147,7 +147,7 @@ public sealed class WebhookService(NpgsqlDataSource dataSource, ISecretStore sec
 
 public sealed record JobRow(Guid Id, string Kind, string State, Guid? TenantId, string? TenantName, Guid? ObjectId, string? ObjectName, string? WorkflowId,
     DateTimeOffset CreatedAt, DateTimeOffset? StartedAt, DateTimeOffset? FinishedAt, string ResultCounts, string? Error, long? ItemsSoFar = null,
-    long? BytesSoFar = null, long? ExpectedItems = null, long? ExpectedBytes = null)
+    long? BytesSoFar = null, long? ExpectedItems = null, long? ExpectedBytes = null, Guid? RestoreId = null)
 {
     /// <summary>
     /// How far a running backup is, and an estimate of the time left, from its own pace so far: that pace already reflects
@@ -189,13 +189,15 @@ public sealed class JobsService(NpgsqlDataSource dataSource)
         await using var session = await OrganizationSession.BeginAsync(dataSource, access, cancellationToken).ConfigureAwait(false);
         var rows = await session.Connection.QueryAsync<(Guid Id, string Kind, string State, Guid? TenantId, string? TenantName, Guid? CustomerId, Guid? ObjectId,
             string? ObjectName, string? WorkflowId, DateTime CreatedAt, DateTime? StartedAt, DateTime? FinishedAt, string ResultCounts, string? Error,
-            long? ItemsSoFar, long? BytesSoFar, long? ExpectedItems, long? ExpectedBytes)>(new CommandDefinition(
+            long? ItemsSoFar, long? BytesSoFar, long? ExpectedItems, long? ExpectedBytes, Guid? RestoreId)>(new CommandDefinition(
             """
             SELECT j.id, j.kind, j.state, j.tenant_id, t.display_name, t.customer_id, j.protected_object_id, o.display_name, j.workflow_id,
                    j.created_at, j.started_at, j.finished_at, j.result_counts::text, j.error,
                    -- A running backup has no counts yet; the items it has stored so far show that it moves.
                    p.items AS items_so_far, p.bytes AS bytes_so_far,
-                   (j.progress->>'expected_items')::bigint AS expected_items, (j.progress->>'expected_bytes')::bigint AS expected_bytes
+                   (j.progress->>'expected_items')::bigint AS expected_items, (j.progress->>'expected_bytes')::bigint AS expected_bytes,
+                   -- A restore or export job opens its own report.
+                   (SELECT r.id FROM vaulty.restores r WHERE r.job_id = j.id AND j.kind IN ('restore', 'export') LIMIT 1) AS restore_id
               FROM vaulty.jobs j LEFT JOIN vaulty.tenants t ON t.id = j.tenant_id LEFT JOIN vaulty.protected_objects o ON o.id = j.protected_object_id
               LEFT JOIN LATERAL (SELECT count(*) AS items, coalesce(sum(i.size), 0)::bigint AS bytes
                                    FROM vaulty.items i JOIN vaulty.snapshots s ON s.id = i.first_snapshot_id
@@ -212,7 +214,7 @@ public sealed class JobsService(NpgsqlDataSource dataSource)
         return rows.Where(r => r.CustomerId is { } c ? access.Allows(Permissions.JobsView, c) : access.Allows(Permissions.JobsView, null))
             .Take(PageSize)
             .Select(r => new JobRow(r.Id, r.Kind, r.State, r.TenantId, r.TenantName, r.ObjectId, r.ObjectName, r.WorkflowId, Utc(r.CreatedAt)!.Value, Utc(r.StartedAt),
-                Utc(r.FinishedAt), r.ResultCounts, r.Error, r.ItemsSoFar, r.BytesSoFar, r.ExpectedItems, r.ExpectedBytes)).ToList();
+                Utc(r.FinishedAt), r.ResultCounts, r.Error, r.ItemsSoFar, r.BytesSoFar, r.ExpectedItems, r.ExpectedBytes, r.RestoreId)).ToList();
     }
 
     /// <summary>

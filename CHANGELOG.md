@@ -229,6 +229,8 @@ All notable changes to this project are documented in this file. The format foll
 
 - The vault recovery download in Settings > Storage is now a recovery file with the read-only certificate of every
   paired vault, instead of one certificate.
+- A backup job shows, next to what its snapshot holds, how many items the run found new or changed and how many were
+  removed at the source since the previous snapshot. The counts of the snapshot itself stay what it holds.
 
 ### Fixed
 
@@ -287,6 +289,12 @@ All notable changes to this project are documented in this file. The format foll
   not do; it now has nothing to read and ends at once.
 - The garbage collection activity reports its progress to Temporal, so a long run is no longer stopped after 30
   seconds without a heartbeat.
+- A snapshot that is partial because Microsoft 365 reports a different item count for a folder than the snapshot holds
+  counts that difference as an exception: its job no longer reads "0 exceptions".
+- The result of a job reads as words ("10 messages, 14 folders", "2 mailboxes, 2 OneDrives", "1 of 1 item exported")
+  instead of the raw counts ("4 file", "1 folders", and "restored" for an export).
+- Report on a restore or export in the jobs list opens the report of that restore or export instead of the protected
+  object.
 
 ## [0.1.0] - 2026-12-08
 

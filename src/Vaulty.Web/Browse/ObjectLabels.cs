@@ -33,7 +33,7 @@ public static class ObjectLabels
     /// <summary>"4,982 messages, 12 events" from the snapshot's counts, without the totals and folders.</summary>
     public static string Counts(IReadOnlyDictionary<string, long> counts)
     {
-        var parts = counts.Where(c => c.Key is not ("items" or "folders" or "exceptions") && c.Value > 0)
+        var parts = counts.Where(c => c.Key is not ("items" or "folders" or "exceptions" or "changed" or "removed") && c.Value > 0)
             .OrderByDescending(c => c.Value)
             .Select(c => $"{c.Value.ToString("N0", CultureInfo.InvariantCulture)} {Plural(c.Key, c.Value)}");
         var text = string.Join(", ", parts);

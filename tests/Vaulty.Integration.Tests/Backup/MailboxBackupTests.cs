@@ -394,6 +394,7 @@ public sealed class MailboxBackupTests(TemporalFixture fixture, ITestOutputHelpe
         harness.StartWorker();
 
         var random = new Random(5);
+        var previous = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var run = 0; run < 4; run++)
         {
             if (run > 0)
@@ -406,6 +407,10 @@ public sealed class MailboxBackupTests(TemporalFixture fixture, ITestOutputHelpe
             var (outcome, snapshotId) = await harness.BackupAsync(mailbox);
             Assert.False(outcome.IsPartial, $"run {run}: partial with {outcome.Exceptions} exceptions");
             Assert.Equal(simulator.Items.Count, outcome.ItemCounts["items"]);
+            // The job tells what this run changed, next to what the snapshot holds.
+            Assert.Equal(simulator.Items.Values.Count(i => !previous.TryGetValue(i.Id, out var v) || v != i.Version), outcome.ItemCounts["changed"]);
+            Assert.Equal(previous.Keys.Count(id => !simulator.Items.ContainsKey(id)), outcome.ItemCounts["removed"]);
+            previous = simulator.Items.Values.ToDictionary(i => i.Id, i => i.Version, StringComparer.Ordinal);
 
             var entries = await harness.ReadSnapshotAsync(mailbox, snapshotId);
             var items = entries.Where(e => e.Kind != "folder").ToList();
@@ -457,6 +462,24 @@ public sealed class MailboxBackupTests(TemporalFixture fixture, ITestOutputHelpe
         var (second, _) = await harness.BackupAsync(mailbox);
         Assert.False(second.IsPartial, $"{second.Exceptions} exceptions");
         Assert.True(await owner.ExecuteScalarAsync<bool>("SELECT limited_fidelity FROM vaulty.items WHERE source_id = @id", new { id = limited.Id }));
+    }
+
+    [TemporalFact]
+    public async Task A_count_difference_with_the_source_makes_the_snapshot_partial_and_counts_as_an_exception()
+    {
+        using var simulator = new MailboxSimulator(items: 20, seed: 4);
+        await using var harness = new BackupHarness(fixture, simulator);
+        await harness.SeedTenantAsync();
+        var mailbox = await harness.SeedMailboxAsync();
+        harness.StartWorker();
+
+        simulator.ExtraReportedItems["f-inbox"] = 2;
+        var (outcome, _) = await harness.BackupAsync(mailbox);
+        Assert.True(outcome.IsPartial);
+        Assert.Equal(1, outcome.Exceptions);
+        // The counts say so too: a partial snapshot never reads "0 exceptions".
+        Assert.Equal(1, outcome.ItemCounts["exceptions"]);
+        Assert.Equal(simulator.Items.Count, outcome.ItemCounts["items"]);
     }
 
     [TemporalFact]

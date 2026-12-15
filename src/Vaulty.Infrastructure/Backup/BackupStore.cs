@@ -28,7 +28,16 @@ public sealed record FolderCount(string FolderId, string Name, long SourceCount)
 
 public sealed record ItemException(string SourceId, string? FolderId, string ErrorCode, string? Detail);
 
-public sealed record CommitResult(bool Partial, Dictionary<string, long> Counts, IReadOnlyList<ItemException> Exceptions, byte[] RootHash);
+/// <summary>
+/// The outcome of a commit. <see cref="Counts"/> are the snapshot's own counts (what it holds); <see cref="Changed"/> and
+/// <see cref="Removed"/> are what this run found new or changed and gone at the source, for the job's result.
+/// </summary>
+public sealed record CommitResult(bool Partial, Dictionary<string, long> Counts, IReadOnlyList<ItemException> Exceptions, byte[] RootHash,
+    long Changed = 0, long Removed = 0)
+{
+    /// <summary>The snapshot's counts with what this run changed: the result of the backup job.</summary>
+    public Dictionary<string, long> JobCounts => new(Counts) { ["changed"] = Changed, ["removed"] = Removed };
+}
 
 /// <summary>
 /// Encrypts item metadata (subject, names, addresses) for the database with the tenant's metadata key. Layout:
@@ -372,6 +381,7 @@ public sealed class BackupStore(NpgsqlDataSource dataSource, TimeProvider clock)
         DateTimeOffset startedAt;
         long sequence;
         List<string> newPacks;
+        long removed;
         await using (var session = await Session(target, cancellationToken).ConfigureAwait(false))
         {
             var snapshot = await session.Connection.QuerySingleAsync<(DateTime StartedAt, long Sequence)>(new CommandDefinition(
@@ -382,7 +392,8 @@ public sealed class BackupStore(NpgsqlDataSource dataSource, TimeProvider clock)
             // Membership after this snapshot: the latest version of every source item that is not removed.
             members = (await session.Connection.QueryAsync<MemberRow>(new CommandDefinition(
                 """
-                SELECT DISTINCT ON (i.source_id) i.id, i.source_id, i.parent_source_id, i.kind, i.sealed_metadata, i.content_hash, i.size, i.content_chunks
+                SELECT DISTINCT ON (i.source_id) i.id, i.source_id, i.parent_source_id, i.kind, i.sealed_metadata, i.content_hash, i.size, i.content_chunks,
+                       i.first_snapshot_id = @SnapshotId AS is_new
                   FROM vaulty.items i
                  WHERE i.tenant_id = @TenantId AND i.protected_object_id = @ProtectedObjectId AND i.deleted_in_snapshot_id IS NULL
                    AND (i.state = 'committed' OR i.first_snapshot_id = @SnapshotId)
@@ -394,6 +405,15 @@ public sealed class BackupStore(NpgsqlDataSource dataSource, TimeProvider clock)
                 SELECT source_id, folder_id, error_code, error_detail AS detail FROM vaulty.item_failures
                  WHERE protected_object_id = @ProtectedObjectId AND last_snapshot_id = @SnapshotId AND resolved_at IS NULL ORDER BY source_id
                 """, target, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
+            // Items that this run found gone at the source (folders not counted). A retried commit finds them already ended by this snapshot.
+            removed = await session.Connection.ExecuteScalarAsync<long>(new CommandDefinition(
+                """
+                SELECT count(DISTINCT r.source_id) FROM vaulty.pending_removals r
+                  JOIN vaulty.items i ON i.tenant_id = @TenantId AND i.protected_object_id = @ProtectedObjectId AND i.source_id = r.source_id
+                                     AND i.kind <> 'folder' AND i.state = 'committed'
+                                     AND (i.deleted_in_snapshot_id IS NULL OR i.deleted_in_snapshot_id = @SnapshotId)
+                 WHERE r.snapshot_id = @SnapshotId
+                """, target, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
             newPacks = (await session.Connection.QueryAsync<string>(new CommandDefinition(
                 "SELECT object_key FROM vaulty.packs WHERE tenant_id = @TenantId AND state = 'staged'", target, session.Transaction,
                 cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
@@ -429,7 +449,8 @@ public sealed class BackupStore(NpgsqlDataSource dataSource, TimeProvider clock)
         var counts = members.Where(m => m.Kind != "folder").GroupBy(m => m.Kind).ToDictionary(g => g.Key, g => (long)g.Count());
         counts["folders"] = members.Count(m => m.Kind == "folder");
         counts["items"] = members.Count(m => m.Kind != "folder");
-        counts["exceptions"] = exceptions.Count;
+        // Every reason the snapshot is partial counts, count differences with Microsoft 365 included.
+        counts["exceptions"] = allExceptions.Count;
         var partial = allExceptions.Count > 0;
         var countsJson = JsonSerializer.Serialize(counts.OrderBy(c => c.Key, StringComparer.Ordinal).ToDictionary());
         var exceptionsJson = JsonSerializer.Serialize(allExceptions);
@@ -510,7 +531,7 @@ public sealed class BackupStore(NpgsqlDataSource dataSource, TimeProvider clock)
                 new { snapshot = target.SnapshotId, items = counts["items"], exceptions = allExceptions.Count }, cancellationToken).ConfigureAwait(false);
             await session.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
-        return new CommitResult(partial, counts, allExceptions, rootHash);
+        return new CommitResult(partial, counts, allExceptions, rootHash, members.Count(m => m.Kind != "folder" && m.IsNew), removed);
     }
 
     /// <summary>
@@ -612,5 +633,6 @@ public sealed class BackupStore(NpgsqlDataSource dataSource, TimeProvider clock)
         public byte[]? ContentHash { get; set; }
         public long Size { get; set; }
         public byte[]? ContentChunks { get; set; }
+        public bool IsNew { get; set; }
     }
 }

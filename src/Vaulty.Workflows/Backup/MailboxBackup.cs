@@ -336,7 +336,7 @@ public sealed class MailboxActivities(NpgsqlDataSource dataSource, GraphServices
         var result = await Heartbeats.WhileRunningAsync(() => context.Heartbeat(), () => store.CommitAsync(backup.Target, repositoryKeys, writer, reader,
             input.Folders.Select(f => new FolderCount(f.Id, f.Name, f.SourceCount)).ToList(), policy.LockUntil(clock.GetUtcNow()),
             TimeSpan.FromMinutes(policy.FrequencyMinutes), context.CancellationToken));
-        return new BackupOutcome(result.Counts, result.Partial, result.Exceptions.Count);
+        return new BackupOutcome(result.JobCounts, result.Partial, result.Exceptions.Count);
     }
 
     [Activity]

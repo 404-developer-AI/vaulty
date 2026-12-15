@@ -139,7 +139,7 @@
                                 }
                             </div>
                         }
-                        @Counts(context.ResultCounts)
+                        @Vaulty.Web.Browse.JobResults.Text(context.Kind, context.ResultCounts)
                         @if (!string.IsNullOrEmpty(context.Error))
                         {
                             <div class="vy-state-reason" style="color: var(--vy-error-text)">@context.Error</div>
@@ -152,9 +152,9 @@
                 }
             }
             <MudTd Class="vy-actions-cell">
-                @if (context.Kind is "restore" or "export" && context.ObjectId is not null)
+                @if (context.Kind is "restore" or "export" && context.RestoreId is { } restoreId)
                 {
-                    <MudButton Size="Size.Small" Variant="Variant.Text" Href="@($"/objects/{context.ObjectId}")">Report</MudButton>
+                    <MudButton Size="Size.Small" Variant="Variant.Text" Href="@($"/restores/{restoreId}")">Report</MudButton>
                 }
                 @if (context.Kind is "backup" or "discovery" && context.State is "queued" or "running")
                 {
@@ -309,18 +309,4 @@
         >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MB",
         _ => $"{bytes / 1024.0:0} KB",
     };
-
-    private static string Counts(string json)
-    {
-        try
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(json);
-            return string.Join(", ", doc.RootElement.EnumerateObject().Where(p => p.Value.ValueKind == System.Text.Json.JsonValueKind.Number)
-                .Select(p => $"{p.Value.GetInt64().ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} {p.Name.Replace('_', ' ')}"));
-        }
-        catch (System.Text.Json.JsonException)
-        {
-            return "";
-        }
-    }
 }
