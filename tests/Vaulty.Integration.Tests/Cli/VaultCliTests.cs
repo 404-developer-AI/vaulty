@@ -483,4 +483,105 @@ public sealed class VaultCliTests
         Assert.Equal(0, await CliApp.RunAsync(["vault", "snapshot"], host, output, TextWriter.Null, checkRoot: false));
         Assert.Contains(host.CommandLines, l => l.StartsWith("zfs snapshot -r vaulty@", StringComparison.Ordinal));
     }
+
+    private static string AlarmMailLine(DateTimeOffset notAfter, string sender = "vault1-alarms@example.com")
+    {
+        using var rsa = System.Security.Cryptography.RSA.Create(2048);
+        var request = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=Vaulty Vault alarms (vault1.example.com)", rsa,
+            System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using var certificate = request.CreateSelfSigned(notAfter.AddDays(-730), notAfter);
+        var pfx = Convert.ToBase64String(certificate.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pkcs12));
+        return $"{AlarmMailConnection.Prefix}11111111-2222-3333-4444-555555555555:66666666-7777-8888-9999-000000000000:{sender}:{pfx}";
+    }
+
+    [Fact]
+    public async Task Alarm_mail_through_Microsoft_365_replaces_SMTP_keeps_the_webhook_and_sends_a_test_alarm()
+    {
+        var host = await InstalledAsync();
+        var config = System.Text.Json.Nodes.JsonNode.Parse(host.Files[VaultPaths.Config])!;
+        config["Vault"]!["Alarms"]!["WebhookUrl"] = "https://alarms.example.com/vault";
+        host.Files[VaultPaths.Config] = config.ToJsonString();
+        var line = AlarmMailLine(DateTimeOffset.UtcNow.AddDays(700));
+        using var output = new StringWriter();
+
+        Assert.Equal(0, await VaultAlarmMail.RunAsync(["alarm-mail", "--to", "storage-alarms@example.com"], host, () => line, output, CancellationToken.None));
+
+        using var written = JsonDocument.Parse(host.Files[VaultPaths.Config]);
+        var alarms = written.RootElement.GetProperty("Vault").GetProperty("Alarms");
+        foreach (var smtp in new[] { "SmtpHost", "SmtpPort", "SmtpSecurity", "SmtpUserName", "SmtpPassword" }) Assert.False(alarms.TryGetProperty(smtp, out _), smtp);
+        Assert.Equal("https://alarms.example.com/vault", alarms.GetProperty("WebhookUrl").GetString());
+        Assert.Equal("vault1-alarms@example.com", alarms.GetProperty("MailFrom").GetString());
+        Assert.Equal("storage-alarms@example.com", alarms.GetProperty("MailTo").GetString());
+        Assert.Equal("11111111-2222-3333-4444-555555555555", alarms.GetProperty("GraphTenantId").GetString());
+        Assert.Equal("66666666-7777-8888-9999-000000000000", alarms.GetProperty("GraphClientId").GetString());
+        Assert.Equal(line.Split(':')[^1], alarms.GetProperty("GraphCertificate").GetString());
+        Assert.Contains($"chgrp {VaultPaths.User} {VaultPaths.Config}", host.CommandLines);
+        Assert.Contains($"systemctl restart {VaultPaths.Service}", host.CommandLines);
+        Assert.Contains(host.CommandLines, l => l.EndsWith("vaulty-vault test-alarm", StringComparison.Ordinal));
+        // The private key is never echoed.
+        Assert.DoesNotContain(line.Split(':')[^1][..40], output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Check that it arrived", output.ToString(), StringComparison.Ordinal);
+
+        // Nothing changes on a wrong line, an expired certificate or without a recipient.
+        var before = host.Files[VaultPaths.Config];
+        await Assert.ThrowsAsync<InstallException>(() => VaultAlarmMail.RunAsync(["alarm-mail", "--to", "storage-alarms@example.com"], host, () => "hello", TextWriter.Null, CancellationToken.None));
+        await Assert.ThrowsAsync<InstallException>(() => VaultAlarmMail.RunAsync(["alarm-mail", "--to", "storage-alarms@example.com"], host,
+            () => AlarmMailLine(DateTimeOffset.UtcNow.AddDays(-1)), TextWriter.Null, CancellationToken.None));
+        await Assert.ThrowsAsync<InstallException>(() => VaultAlarmMail.RunAsync(["alarm-mail"], host, () => line, TextWriter.Null, CancellationToken.None));
+        await Assert.ThrowsAsync<InstallException>(() => VaultAlarmMail.RunAsync(["alarm-mail", "--to", "storage-alarms@example.com"], host,
+            () => line[..^20], TextWriter.Null, CancellationToken.None));
+        Assert.Equal(before, host.Files[VaultPaths.Config]);
+
+        // A resumed installation writes the configuration again from the answers: the Microsoft 365 mail stays.
+        var again = VaultSteps.VaultConfigJson(Answers with { Alarms = Answers.Alarms! with { SmtpHost = null, MailTo = null, Webhook = "https://alarms.example.com/vault" } }, before);
+        using var kept = JsonDocument.Parse(again);
+        Assert.Equal("66666666-7777-8888-9999-000000000000", kept.RootElement.GetProperty("Vault").GetProperty("Alarms").GetProperty("GraphClientId").GetString());
+    }
+
+    [Fact]
+    public async Task Doctor_warns_a_month_before_the_alarm_mail_certificate_expires()
+    {
+        var host = await InstalledAsync();
+        var now = VaultSnapshots.ReadLedger(host).Max(e => e.CreatedAt).AddMinutes(20);
+        Healthy(host);
+        host.Files[VaultPaths.Config] = VaultAlarmMail.Configure(host.Files[VaultPaths.Config], AlarmMailConnection.Parse(AlarmMailLine(DateTimeOffset.UtcNow.AddDays(400)), DateTimeOffset.UtcNow),
+            "storage-alarms@example.com");
+        Assert.DoesNotContain((await VaultDoctor.CheckAsync(host, Answers, now, CancellationToken.None)).Findings, f => f.Contains("alarm mail", StringComparison.Ordinal));
+        host.Files[VaultPaths.Config] = VaultAlarmMail.Configure(host.Files[VaultPaths.Config], AlarmMailConnection.Parse(AlarmMailLine(DateTimeOffset.UtcNow.AddDays(12)), DateTimeOffset.UtcNow),
+            "storage-alarms@example.com");
+        Assert.Contains((await VaultDoctor.CheckAsync(host, Answers, now, CancellationToken.None)).Findings,
+            f => f.Contains("alarm mail through Microsoft 365 expires on", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_new_vault_can_choose_alarm_mail_through_Microsoft_365_and_connects_it_after_the_installation()
+    {
+        var answers = InstallAnswers.Parse("""
+            profile: vault
+            environment: production
+            fqdn: vault2.example.com
+            vault:
+              disks: /dev/sdb /dev/sdc /dev/sdd /dev/sde /dev/sdf /dev/sdg
+              listen_address: 10.20.0.11
+              allow_from: 10.20.0.5
+            alarms:
+              microsoft365: yes
+              mail_to: storage-alarms@example.com
+            """);
+        Assert.Empty(answers.Validate(8));
+        Assert.True(answers.Alarms!.Microsoft365);
+        Assert.False(answers.Alarms.Mail);
+        Assert.Contains((answers with { Alarms = answers.Alarms with { SmtpHost = "smtp.example.com" } }).Validate(8),
+            p => p.Contains("replaces SMTP", StringComparison.Ordinal));
+        Assert.Contains((answers with { Alarms = answers.Alarms with { MailTo = null, Webhook = "https://alarms.example.com/v" } }).Validate(8),
+            p => p.Contains("need alarms.mail_to", StringComparison.Ordinal));
+        using var config = JsonDocument.Parse(VaultSteps.VaultConfigJson(answers, null));
+        Assert.Equal("storage-alarms@example.com", config.RootElement.GetProperty("Vault").GetProperty("Alarms").GetProperty("MailTo").GetString());
+
+        var host = VaultHost();
+        using var log = new StringWriter();
+        await VaultSteps.TestAlarmAsync(new InstallContext(host, answers, Host, FakeHost.Release, "0.1.0", log), CancellationToken.None);
+        Assert.Contains("vaulty vault alarm-mail --to storage-alarms@example.com", log.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(host.CommandLines, l => l.Contains("test-alarm", StringComparison.Ordinal));
+    }
 }

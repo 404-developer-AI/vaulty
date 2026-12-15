@@ -28,7 +28,7 @@ builder.Services.AddScoped<AccountAudit>();
 builder.Services.AddScoped<UserDirectory>();
 builder.Services.AddScoped<StorageSetupAssistant>();
 builder.Services.AddScoped<Vaulty.Infrastructure.Storage.VaultSetup>();
-builder.Services.AddSingleton<IMailSender, SmtpMailSender>();
+builder.Services.AddVaultyMail(builder.Configuration);
 builder.Services.AddScoped<CustomerService>();
 builder.Services.AddScoped<TenantService>();
 // Connecting tenants from the browser: the setup app, delegated sign-ins held in memory, and certificate rolling.

@@ -149,6 +149,23 @@ one of them. `listen_address` is the vault's address on the storage network, `al
 the Vaulty host; nothing else can reach the vault. A vault needs its own alarm channel, mail or an `https://` webhook,
 that does not depend on Vaulty.
 
+Mail through Microsoft 365 (recommended over SMTP) uses an app registration of the vault's own, separate from the one
+the Vaulty portal sends with, so whoever controls the Vaulty host cannot silence or forge the vault's alarms. The app
+gets no Microsoft Graph permission in Entra; Exchange Online lets it send as one mailbox only. To set it up, on a
+computer with PowerShell 7, as a Global Administrator of your own tenant:
+
+```powershell
+./vault-alarm-mail.ps1 -Sender vault1-alarms@example.com -VaultName vault1.example.com
+```
+
+The script is attached to every release (`vault-alarm-mail.ps1`, its checksum in the signed `SHA256SUMS`; the source is
+`deploy/install/vault/vault-alarm-mail.ps1`). It creates the certificate in memory and prints one line that
+holds it with the tenant and application IDs. On the vault's console run
+`vaulty vault alarm-mail --to storage-alarms@example.com` and paste that line; it is not shown and not kept in the
+shell history. SMTP then stops (a webhook stays) and a test alarm is sent; a new grant in Exchange Online can take up to
+two hours. For a new vault, `alarms.microsoft365: yes` with `alarms.mail_to` in the answers file prepares this; connect
+it after the installation the same way. `vaulty doctor` warns 30 days before the certificate expires.
+
 What the installer sets up:
 
 - the ZFS pool `vaulty` with datasets for objects, key volumes and state; compression and deduplication are off;
@@ -197,7 +214,7 @@ vaulty master-key restore
 vaulty db backup-now | verify | restore --target-time <ts>
 vaulty logs [unit] [--since <ts>]
 vaulty uninstall [--purge --confirm <hostname>]
-vaulty vault pair | events [n] | releases | clock | release-wait | clients | identity | peers | moves | test-alarm | snapshot   (on a vault)
+vaulty vault pair | events [n] | releases | clock | release-wait | clients | identity | peers | moves | test-alarm | alarm-mail | snapshot   (on a vault)
 ```
 
 The installer puts `vaulty` on root's PATH as a link `/usr/local/bin/vaulty` to `/opt/vaulty/current/bin/vaulty`.

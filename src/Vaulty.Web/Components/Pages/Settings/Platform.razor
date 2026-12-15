@@ -6,35 +6,99 @@
 @inject PlatformSettings Settings
 @inject ISecretStore Secrets
 @inject IMailSender Mail
+@inject Microsoft365MailSender Microsoft365
 @inject NavigationManager Navigation
 @inject TimeProvider Clock
+@inject DisplayTime Time
 @inject ISnackbar Snackbar
 
 <PageTitle>E-mail and display · Vaulty</PageTitle>
 
-<PageHeader Title="E-mail and display" Lede="E-mail for alerts and digests, how times are shown, and the defaults for new webhooks. Saving asks you to confirm it's you." />
+<PageHeader Title="E-mail and display" Lede="E-mail for alerts and digests (through Microsoft 365 or an SMTP server), how times are shown, and the defaults for new webhooks. Saving asks you to confirm it's you." />
 
-<Section Title="E-mail (SMTP)" Description="Vaulty sends alerts and the daily digest through this server. Export links are never sent by e-mail.">
-    <div class="vy-grid-2" style="max-width: 820px">
-        <MudTextField @bind-Value="_host" Label="Server" Variant="Variant.Outlined" Placeholder="smtp.example.com" />
-        <div class="d-flex gap-3">
-            <MudNumericField @bind-Value="_port" Label="Port" Variant="Variant.Outlined" Style="max-width: 140px" />
-            <MudSelect T="string" @bind-Value="_security" Label="Security" Variant="Variant.Outlined">
-                <MudSelectItem Value="@("starttls")">STARTTLS</MudSelectItem>
-                <MudSelectItem Value="@("ssl")">TLS</MudSelectItem>
-            </MudSelect>
+<Section Title="E-mail" Description="Vaulty sends alerts and the daily digest by e-mail. Export links are never sent by e-mail.">
+    <MudRadioGroup T="string" @bind-Value="_provider" Class="mb-2">
+        <MudRadio Value="@MailProviderSettings.Microsoft365" Color="Color.Primary">Microsoft 365 (recommended)</MudRadio>
+        <MudRadio Value="@MailProviderSettings.Smtp" Color="Color.Primary">SMTP server</MudRadio>
+    </MudRadioGroup>
+
+    @if (_provider == MailProviderSettings.Microsoft365)
+    {
+        <p class="vy-muted mt-0" style="max-width: 820px">
+            Vaulty sends through Microsoft Graph as an app registration in your own tenant. The app signs in with a certificate Vaulty
+            creates (no password), and Exchange Online lets it send as the one sender mailbox below and as no other mailbox.
+        </p>
+        <h3 class="vy-wizard-h">1. Sender mailbox and certificate</h3>
+        <div class="vy-grid-2" style="max-width: 820px">
+            <MudTextField @bind-Value="_m365Sender" Label="Sender mailbox" Variant="Variant.Outlined" Placeholder="vaulty@example.com"
+                          HelperText="An existing mailbox; a shared mailbox works too. Mail comes from this address." />
         </div>
-        <MudTextField @bind-Value="_userName" Label="User name" Variant="Variant.Outlined" />
-        <MudTextField @bind-Value="_password" Label="Password" InputType="InputType.Password" Variant="Variant.Outlined" HelperText="Leave empty to keep the stored password" />
-        <MudTextField @bind-Value="_fromAddress" Label="Sender address" Variant="Variant.Outlined" Placeholder="vaulty@example.com" />
-        <MudTextField @bind-Value="_fromName" Label="Sender name" Variant="Variant.Outlined" />
-    </div>
+        @if (_m365?.CertificateThumbprint is { } thumbprint)
+        {
+            <dl class="vy-fields wide">
+                <dt>Certificate</dt><dd class="vy-mono">@thumbprint</dd>
+                <dt>Valid until</dt><dd>@Time.Absolute(_m365.CertificateExpiresAt)</dd>
+                <dt>Sender</dt><dd>@_m365.Sender</dd>
+            </dl>
+        }
+        <div class="vy-wizard-footer">
+            <span class="vy-grow"></span>
+            <MudButton Variant="@(_m365?.CertificateThumbprint is null ? Variant.Filled : Variant.Text)" Color="Color.Primary" OnClick="CreateCertificateAsync" Disabled="_busy">
+                @(_m365?.CertificateThumbprint is null ? "Create certificate and script" : "New certificate and script")
+            </MudButton>
+        </div>
+
+        @if (_m365Script is not null)
+        {
+            <h3 class="vy-wizard-h">2. Run the script in your tenant</h3>
+            <p class="vy-muted mt-0" style="max-width: 820px">
+                In PowerShell 7, as a Global Administrator of your own tenant (not a customer's). It creates the app registration "@Microsoft365MailSettings.AppName"
+                with this certificate and without any Microsoft Graph permission, and grants it in Exchange Online the right to send as @_m365?.Sender only.
+                It prints the two IDs to enter below.
+            </p>
+            <div class="vy-wizard-footer">
+                <MudButton Variant="Variant.Outlined" StartIcon="@Icons.Material.Outlined.Download" Href="/settings/mail/vaulty-mail.ps1" Target="_blank">Download the script</MudButton>
+            </div>
+            <pre class="vy-script" tabindex="0" aria-label="Set-up script for mail through Microsoft 365">@_m365Script</pre>
+
+            <h3 class="vy-wizard-h">3. Enter the IDs</h3>
+            <div class="vy-grid-2" style="max-width: 820px">
+                <MudTextField @bind-Value="_m365TenantId" Label="Tenant ID" Variant="Variant.Outlined" Placeholder="00000000-0000-0000-0000-000000000000" />
+                <MudTextField @bind-Value="_m365ClientId" Label="Application ID" Variant="Variant.Outlined" Placeholder="00000000-0000-0000-0000-000000000000" />
+            </div>
+        }
+        @if (_tenantWide)
+        {
+            <Notice Tone="warning" Title="This app may send as every mailbox of your tenant">
+                Entra grants it the Microsoft Graph permission Mail.Send. Remove that permission from the app registration (API permissions);
+                the Exchange Online grant from the script is all Vaulty needs.
+            </Notice>
+        }
+    }
+    else
+    {
+        <div class="vy-grid-2" style="max-width: 820px">
+            <MudTextField @bind-Value="_host" Label="Server" Variant="Variant.Outlined" Placeholder="smtp.example.com" />
+            <div class="d-flex gap-3">
+                <MudNumericField @bind-Value="_port" Label="Port" Variant="Variant.Outlined" Style="max-width: 140px" />
+                <MudSelect T="string" @bind-Value="_security" Label="Security" Variant="Variant.Outlined">
+                    <MudSelectItem Value="@("starttls")">STARTTLS</MudSelectItem>
+                    <MudSelectItem Value="@("ssl")">TLS</MudSelectItem>
+                </MudSelect>
+            </div>
+            <MudTextField @bind-Value="_userName" Label="User name" Variant="Variant.Outlined" />
+            <MudTextField @bind-Value="_password" Label="Password" InputType="InputType.Password" Variant="Variant.Outlined" HelperText="Leave empty to keep the stored password" />
+            <MudTextField @bind-Value="_fromAddress" Label="Sender address" Variant="Variant.Outlined" Placeholder="vaulty@example.com" />
+            <MudTextField @bind-Value="_fromName" Label="Sender name" Variant="Variant.Outlined" />
+        </div>
+    }
     <div class="vy-wizard-footer">
         <div style="flex: 0 1 320px"><MudTextField @bind-Value="_testTo" Label="Send a test message to" Variant="Variant.Outlined" Margin="Margin.Dense" /></div>
-        <MudButton Variant="Variant.Outlined" OnClick="TestMailAsync" Disabled="@string.IsNullOrWhiteSpace(_testTo)">Send test message</MudButton>
+        <MudButton Variant="Variant.Outlined" OnClick="TestMailAsync" Disabled="@(_busy || string.IsNullOrWhiteSpace(_testTo))">Send test message</MudButton>
         <span class="vy-grow"></span>
-        <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="SaveSmtpAsync">Save e-mail settings</MudButton>
+        <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="SaveMailAsync" Disabled="_busy">Save e-mail settings</MudButton>
     </div>
+    <p class="vy-muted mb-0" style="font-size: 0.8125rem">The test uses the saved settings: save first.</p>
 </Section>
 
 <Section Title="Display and webhooks">
@@ -59,6 +123,14 @@
     private string _timeZone = DisplaySettings.Default.TimeZone;
     private int _webhookTimeout = DisplaySettings.Default.WebhookTimeoutSeconds;
     private string _actor = "user";
+    private string _provider = MailProviderSettings.Microsoft365;
+    private Microsoft365MailSettings? _m365;
+    private string? _m365Sender;
+    private string? _m365TenantId;
+    private string? _m365ClientId;
+    private string? _m365Script;
+    private bool _tenantWide;
+    private bool _busy;
 
     protected override async Task OnInitializedAsync()
     {
@@ -67,6 +139,12 @@
         {
             (_host, _port, _security, _userName, _fromAddress, _fromName) = (smtp.Host, smtp.Port, smtp.Security, smtp.UserName, smtp.FromAddress, smtp.FromName);
         }
+        _m365 = await Microsoft365.GetAsync();
+        (_m365Sender, _m365TenantId, _m365ClientId) = (_m365?.Sender, _m365?.TenantId?.ToString(), _m365?.ClientId?.ToString());
+        _m365Script = await Microsoft365.ScriptAsync();
+        // Without a choice saved: SMTP when it was set up before there was a choice, Microsoft 365 otherwise.
+        _provider = (await Settings.GetAsync<MailProviderSettings>(MailProviderSettings.SettingKey))?.Provider
+                    ?? (_host is null ? MailProviderSettings.Microsoft365 : MailProviderSettings.Smtp);
         var display = await Settings.GetAsync<DisplaySettings>(DisplaySettings.SettingKey) ?? DisplaySettings.Default;
         (_timeZone, _webhookTimeout) = (display.TimeZone, display.WebhookTimeoutSeconds);
     }
@@ -78,9 +156,53 @@
         return false;
     }
 
-    private async Task SaveSmtpAsync()
+    private async Task CreateCertificateAsync()
     {
         if (!await ConfirmedAsync()) return;
+        if (string.IsNullOrWhiteSpace(_m365Sender) || !System.Net.Mail.MailAddress.TryCreate(_m365Sender.Trim(), out _))
+        {
+            Snackbar.Add("Enter the sender mailbox as an e-mail address.", Severity.Warning);
+            return;
+        }
+        _busy = true;
+        try
+        {
+            _m365 = await Microsoft365.CreateCertificateAsync(_m365Sender, _actor);
+            (_m365TenantId, _m365ClientId, _tenantWide) = (null, null, false);
+            _m365Script = await Microsoft365.ScriptAsync();
+            Snackbar.Add("Certificate created. Run the script, then enter the IDs it prints.", Severity.Success);
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task SaveMailAsync()
+    {
+        if (!await ConfirmedAsync()) return;
+        if (_provider == MailProviderSettings.Microsoft365)
+        {
+            if (_m365?.CertificateThumbprint is null)
+            {
+                Snackbar.Add("Create the certificate and run the script first.", Severity.Warning);
+                return;
+            }
+            if (!Guid.TryParse(_m365TenantId?.Trim(), out var tenantId) || !Guid.TryParse(_m365ClientId?.Trim(), out var clientId))
+            {
+                Snackbar.Add("Enter the tenant ID and the application ID the script printed.", Severity.Warning);
+                return;
+            }
+            if (!string.Equals(_m365Sender?.Trim(), _m365.Sender, StringComparison.OrdinalIgnoreCase))
+            {
+                Snackbar.Add($"The script grants {_m365.Sender} only. For another sender, create a new certificate and script.", Severity.Warning);
+                return;
+            }
+            _m365 = await Microsoft365.SaveIdsAsync(tenantId, clientId, _actor);
+            await Settings.SetAsync(MailProviderSettings.SettingKey, new MailProviderSettings(MailProviderSettings.Microsoft365), _actor);
+            Snackbar.Add("Mail goes through Microsoft 365 from now on. Send a test message to check it.", Severity.Success);
+            return;
+        }
         if (string.IsNullOrWhiteSpace(_host) || string.IsNullOrWhiteSpace(_fromAddress))
         {
             Snackbar.Add("Enter the server and the sender address.", Severity.Warning);
@@ -92,22 +214,30 @@
             await Secrets.SetAsync(SmtpSettings.PasswordSecret, System.Text.Encoding.UTF8.GetBytes(_password), _actor);
             _password = null;
         }
+        await Settings.SetAsync(MailProviderSettings.SettingKey, new MailProviderSettings(MailProviderSettings.Smtp), _actor);
         Snackbar.Add("SMTP settings saved.", Severity.Success);
     }
 
     private async Task TestMailAsync()
     {
         if (string.IsNullOrWhiteSpace(_testTo)) return;
+        _busy = true;
         try
         {
             await Mail.SendAsync(new MailMessage(_testTo.Trim(), "Vaulty test message",
                 "This message confirms that Vaulty can send e-mail for alerts and digests.", null));
-            Snackbar.Add("Test message sent.", Severity.Success);
+            _tenantWide = (await Settings.GetAsync<MailProviderSettings>(MailProviderSettings.SettingKey))?.Provider == MailProviderSettings.Microsoft365
+                          && await Microsoft365.HasTenantWidePermissionAsync();
+            Snackbar.Add(_tenantWide ? "Test message sent, but the app may send as every mailbox: see the warning." : "Test message sent.",
+                _tenantWide ? Severity.Warning : Severity.Success);
         }
-        catch (Exception ex) when (ex is MailKit.ServiceNotConnectedException or MailKit.Security.AuthenticationException or MailKit.Net.Smtp.SmtpCommandException
-                                       or MailKit.Net.Smtp.SmtpProtocolException or System.Net.Sockets.SocketException or InvalidOperationException)
+        catch (Exception ex) when (MailConfiguration.IsDeliveryFailure(ex) || ex is InvalidOperationException)
         {
             Snackbar.Add($"The test message could not be sent: {ex.Message}", Severity.Error);
+        }
+        finally
+        {
+            _busy = false;
         }
     }
 

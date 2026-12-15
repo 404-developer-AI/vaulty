@@ -28,6 +28,13 @@ public static class MicrosoftConnectEndpoints
                 ? Results.File(certificate, "application/pkix-cert", "vaulty-setup.cer")
                 : Results.NotFound())
             .RequireAuthorization("perm:" + Permissions.SettingsManage);
+
+        // The set-up script of mail through Microsoft 365: holds the public certificate only.
+        app.MapGet("/settings/mail/vaulty-mail.ps1", async (Vaulty.Infrastructure.Platform.Microsoft365MailSender mail, CancellationToken cancellationToken) =>
+                await mail.ScriptAsync(cancellationToken).ConfigureAwait(false) is { } script
+                    ? Results.File(System.Text.Encoding.UTF8.GetBytes(script), "text/plain; charset=utf-8", "vaulty-mail.ps1")
+                    : Results.NotFound())
+            .RequireAuthorization("perm:" + Permissions.SettingsManage);
     }
 
     /// <summary>A same-site navigation to the next page (a redirect would keep the cross-site origin and drop the cookie).</summary>

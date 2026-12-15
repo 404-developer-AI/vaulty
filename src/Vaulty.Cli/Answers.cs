@@ -92,7 +92,7 @@ public sealed partial record InstallAnswers
         problems.AddRange(v.Validate(development));
         if (Alarms is not { } a || !a.Any)
         {
-            if (!development) problems.Add("a vault needs its own alarm channel: alarms.mail_to with alarms.smtp_host, or alarms.webhook.");
+            if (!development) problems.Add("a vault needs its own alarm channel: alarms.mail_to with alarms.smtp_host or alarms.microsoft365, or alarms.webhook.");
         }
         else
         {
@@ -130,7 +130,8 @@ public sealed partial record InstallAnswers
                 Int("vault.port") ?? VaultAnswers.DefaultPort, List(Get("vault.allow_from")), Get("vault.scrub") ?? "monthly",
                 Get("vault.time_servers") is { } servers ? List(servers) : VaultAnswers.DefaultTimeServers) { Peers = List(Get("vault.peers")) },
             Alarms = new AlarmAnswers(Get("alarms.mail_to"), Get("alarms.mail_from"), Get("alarms.smtp_host"), Int("alarms.smtp_port") ?? 587,
-                Get("alarms.smtp_security") ?? "starttls", Get("alarms.smtp_username"), Get("alarms.smtp_password"), Get("alarms.webhook")) is { Any: true } alarms ? alarms : null,
+                Get("alarms.smtp_security") ?? "starttls", Get("alarms.smtp_username"), Get("alarms.smtp_password"), Get("alarms.webhook"),
+                Get("alarms.microsoft365") is "yes" or "true") is { Any: true } alarms ? alarms : null,
         };
     }
 
@@ -223,8 +224,12 @@ public sealed record VaultAnswers(IReadOnlyList<string> Disks, int GroupWidth, s
 }
 
 /// <summary>The vault's own alarm channel: mail through an SMTP server, a webhook, or both.</summary>
+/// <param name="Microsoft365">
+/// Mail through Microsoft 365 instead of SMTP. It is connected after the installation on the console (vaulty vault
+/// alarm-mail), because its certificate comes from the set-up script; until then only a webhook sends alarms.
+/// </param>
 public sealed record AlarmAnswers(string? MailTo, string? MailFrom, string? SmtpHost, int SmtpPort, string SmtpSecurity, string? SmtpUserName, string? SmtpPassword,
-    string? Webhook)
+    string? Webhook, bool Microsoft365 = false)
 {
     public bool Any => MailTo is not null || SmtpHost is not null || Webhook is not null;
 
@@ -232,7 +237,12 @@ public sealed record AlarmAnswers(string? MailTo, string? MailFrom, string? Smtp
 
     public IEnumerable<string> Validate(bool development)
     {
-        if ((MailTo is null) != (SmtpHost is null)) yield return "alarms by mail need both alarms.mail_to and alarms.smtp_host.";
+        if (Microsoft365)
+        {
+            if (MailTo is null) yield return "alarms by mail through Microsoft 365 need alarms.mail_to.";
+            if (SmtpHost is not null) yield return "alarms.microsoft365 replaces SMTP: remove alarms.smtp_host.";
+        }
+        else if ((MailTo is null) != (SmtpHost is null)) yield return "alarms by mail need both alarms.mail_to and alarms.smtp_host (or alarms.microsoft365: yes).";
         if (MailTo is not null && !System.Net.Mail.MailAddress.TryCreate(MailTo, out _)) yield return "alarms.mail_to must be an e-mail address.";
         if (MailFrom is not null && !System.Net.Mail.MailAddress.TryCreate(MailFrom, out _)) yield return "alarms.mail_from must be an e-mail address.";
         if (SmtpPort is < 1 or > 65535) yield return "alarms.smtp_port must be a port number.";

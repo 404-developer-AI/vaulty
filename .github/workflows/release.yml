@@ -91,8 +91,8 @@ jobs:
           flag=()
           [ "$FORMAT" = "true" ] && flag=(--format-change)
           bash deploy/ci/build-release.sh "$VERSION" dist "${flag[@]}"
-          cp deploy/install/get-vaulty.sh dist/
-          (cd dist && sha256sum get-vaulty.sh >> SHA256SUMS && cat SHA256SUMS)
+          cp deploy/install/get-vaulty.sh deploy/install/vault/vault-alarm-mail.ps1 dist/
+          (cd dist && sha256sum get-vaulty.sh vault-alarm-mail.ps1 >> SHA256SUMS && cat SHA256SUMS)
 
       - name: Measure size and start-up time
         id: measure
@@ -161,7 +161,7 @@ jobs:
             echo "See CHANGELOG.md for the changes."
           } > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" "${prerelease[@]}" --verify-tag --title "Vaulty ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md" \
-            "dist/vaulty-${VERSION}-linux-x64.tar.gz" dist/SHA256SUMS dist/SHA256SUMS.sigstore.json dist/get-vaulty.sh
+            "dist/vaulty-${VERSION}-linux-x64.tar.gz" dist/SHA256SUMS dist/SHA256SUMS.sigstore.json dist/get-vaulty.sh dist/vault-alarm-mail.ps1
 
   install-test:
     needs: release

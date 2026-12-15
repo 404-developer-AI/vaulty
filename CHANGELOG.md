@@ -204,6 +204,17 @@ All notable changes to this project are documented in this file. The format foll
   raise one alert per tenant (`tenant.new_objects`, also available to webhooks) until someone dismisses it.
 - An empty answer from Microsoft 365 for a tenant that has protected objects fails the discovery instead of marking
   every mailbox and OneDrive as source deleted.
+- Mail through Microsoft 365 instead of SMTP, for alerts and digests (Settings > E-mail and display). Vaulty sends with
+  Microsoft Graph as an app registration in the organization's own tenant that signs in with a certificate Vaulty
+  creates (no password). The app gets no Microsoft Graph permission in Entra; the set-up script grants it, in Exchange
+  Online, the right to send as one sender mailbox only (RBAC for Applications) and shows the check. A test message
+  warns when the app may send as every mailbox after all. SMTP stays available.
+- Vault alarms by mail through Microsoft 365, with an app registration of the vault's own, separate from Vaulty's, so
+  whoever controls the Vaulty host cannot silence or forge them. `vault-alarm-mail.ps1` (attached to every release,
+  checksum in the signed `SHA256SUMS`) creates it and prints one line; `vaulty vault alarm-mail --to <address>` takes
+  that line on the vault's console without echo, replaces SMTP (a webhook stays) and sends a test alarm. A new vault can
+  choose it in its answers file (`alarms.microsoft365: yes`). `vaulty doctor` warns 30 days before its certificate
+  expires.
 
 ### Changed
 

@@ -26,6 +26,7 @@ public static class CliApp
           vaulty vault pair                                   a pairing code for Vaulty (valid 15 minutes, one use)
           vaulty vault events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ...
           vaulty vault snapshot                               the vault's own ZFS snapshots (run every hour by its timer)
+          vaulty vault alarm-mail --to <address>              alarms by mail through Microsoft 365 (after vault-alarm-mail.ps1)
         status, doctor, report, update and uninstall work on a vault as on a Vaulty host.
         """;
 
@@ -491,10 +492,15 @@ public static class CliApp
             await VaultSnapshots.RunAsync(shell, DateTimeOffset.UtcNow, output, ct).ConfigureAwait(false);
             return 0;
         }
+        if (command == "alarm-mail")
+        {
+            // The line holds a private key: read without echo, never from the command line (shell history).
+            return await VaultAlarmMail.RunAsync(args, shell, () => AnsiConsole.Prompt(new TextPrompt<string>("Line:").Secret(null)), output, ct).ConfigureAwait(false);
+        }
         if (command is not ("pair" or "events" or "releases" or "clock" or "release-wait" or "clients" or "identity" or "peers" or "moves" or "test-alarm" or "version"))
         {
             throw new InstallException(
-                "Use: vaulty vault pair | events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ... | identity | peers [confirm|remove <fingerprint>] | moves | test-alarm | snapshot");
+                "Use: vaulty vault pair | events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ... | identity | peers [confirm|remove <fingerprint>] | moves | test-alarm | alarm-mail --to <address> | snapshot");
         }
         if (!shell.FileExists(VaultPaths.Config)) throw new InstallException("This host is not a vault.");
         await output.WriteLineAsync(await VaultSteps.AsServiceAsync(shell, args, ct).ConfigureAwait(false)).ConfigureAwait(false);

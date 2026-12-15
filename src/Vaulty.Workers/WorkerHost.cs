@@ -187,7 +187,7 @@ public static class WorkerHost
             sp.GetRequiredService<VaultStores>()));
         builder.Services.AddSingleton<Vaulty.Infrastructure.Storage.IVaultControl, Vaulty.Infrastructure.Storage.VaultControl>();
         builder.Services.AddSingleton<Vaulty.Infrastructure.Reporting.DashboardService>();
-        builder.Services.AddSingleton<Vaulty.Infrastructure.Platform.IMailSender, Vaulty.Infrastructure.Platform.SmtpMailSender>();
+        Vaulty.Infrastructure.Platform.MailConfiguration.AddVaultyMail(builder.Services, builder.Configuration);
         builder.Services.AddSingleton(new WebhookOptions());
         builder.Services.AddSingleton<IWebhookSender>(sp => new WebhookSender(sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<WebhookOptions>()));
         builder.Services.AddSingleton(new NotificationOptions());

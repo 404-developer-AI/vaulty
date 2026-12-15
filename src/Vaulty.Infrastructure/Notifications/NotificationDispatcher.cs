@@ -177,7 +177,7 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, IWebhook
     public async Task<int> MailAlertsAsync(CancellationToken cancellationToken = default)
     {
         var sent = 0;
-        var smtp = await settings.GetAsync<SmtpSettings>(SmtpSettings.SettingKey, cancellationToken).ConfigureAwait(false);
+        var mailConfigured = await MailConfiguration.IsConfiguredAsync(settings, cancellationToken).ConfigureAwait(false);
         foreach (var organization in await OrganizationsAsync(cancellationToken).ConfigureAwait(false))
         {
             await using var session = await OrganizationSession.BeginAsync(dataSource, organization, cancellationToken).ConfigureAwait(false);
@@ -190,7 +190,7 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, IWebhook
                 """, transaction: session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
             foreach (var alert in alerts)
             {
-                if (smtp is not null && alert.Severity != "info")
+                if (mailConfigured && alert.Severity != "info")
                 {
                     foreach (var recipient in await RecipientsAsync(session, alert.CustomerId, "alert_mail", cancellationToken).ConfigureAwait(false))
                     {
@@ -200,8 +200,7 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, IWebhook
                                 Link(alert.TenantId is { } t ? $"/tenants/{t}" : "/")), cancellationToken).ConfigureAwait(false);
                             sent++;
                         }
-                        catch (Exception ex) when (ex is MailKit.ServiceNotConnectedException or MailKit.Net.Smtp.SmtpCommandException or MailKit.Net.Smtp.SmtpProtocolException
-                                                   or System.Net.Sockets.SocketException or IOException or MailKit.Security.AuthenticationException)
+                        catch (Exception ex) when (MailConfiguration.IsDeliveryFailure(ex))
                         {
                             logger.LogWarning("Alert mail {AlertId} could not be sent: {Error}", alert.Id, ex.Message);
                         }
@@ -218,7 +217,7 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, IWebhook
     public async Task<int> SendDigestsAsync(CancellationToken cancellationToken = default)
     {
         var sent = 0;
-        if (await settings.GetAsync<SmtpSettings>(SmtpSettings.SettingKey, cancellationToken).ConfigureAwait(false) is null) return 0;
+        if (!await MailConfiguration.IsConfiguredAsync(settings, cancellationToken).ConfigureAwait(false)) return 0;
         var display = await settings.GetAsync<DisplaySettings>(DisplaySettings.SettingKey, cancellationToken).ConfigureAwait(false) ?? DisplaySettings.Default;
         var zone = TimeZones.Resolve(display.TimeZone);
         var local = TimeZoneInfo.ConvertTime(clock.GetUtcNow(), zone);
@@ -253,8 +252,7 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, IWebhook
                     await mail.SendAsync(DigestMail.Compose(user.First().Email, day, dashboard, Link("/")), cancellationToken).ConfigureAwait(false);
                     sent++;
                 }
-                catch (Exception ex) when (ex is MailKit.ServiceNotConnectedException or MailKit.Net.Smtp.SmtpCommandException or MailKit.Net.Smtp.SmtpProtocolException
-                                           or System.Net.Sockets.SocketException or IOException or MailKit.Security.AuthenticationException)
+                catch (Exception ex) when (MailConfiguration.IsDeliveryFailure(ex))
                 {
                     logger.LogWarning("The daily digest could not be sent: {Error}", ex.Message);
                 }

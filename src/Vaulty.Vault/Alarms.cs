@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using MailKit.Net.Smtp;
 using MailKit.Security;
 using MimeKit;
+using Vaulty.Core.Notifications;
 
 namespace Vaulty.Vault;
 
@@ -23,10 +24,27 @@ public sealed class AlarmOptions
     /// <summary>Read from the vault's own configuration file, which only the service can read.</summary>
     public string? SmtpPassword { get; set; }
 
+    /// <summary>For mail through SMTP the sender address; for mail through Microsoft 365 the mailbox the mail is sent as.</summary>
     public string? MailFrom { get; set; }
+
     public string? MailTo { get; set; }
 
-    public bool AnyChannel => !string.IsNullOrEmpty(WebhookUrl) || (!string.IsNullOrEmpty(SmtpHost) && !string.IsNullOrEmpty(MailTo));
+    /// <summary>Mail through Microsoft 365: the tenant of the vault's own app registration.</summary>
+    public string? GraphTenantId { get; set; }
+
+    /// <summary>Mail through Microsoft 365: the application (client) id of the vault's own app registration.</summary>
+    public string? GraphClientId { get; set; }
+
+    /// <summary>Mail through Microsoft 365: the app's certificate with its private key (PKCS#12, base64), only in this file.</summary>
+    public string? GraphCertificate { get; set; }
+
+    /// <summary>Mail through Microsoft 365, set up completely (the ids are entered after the script ran).</summary>
+    public bool Microsoft365 => Guid.TryParse(GraphTenantId, out _) && Guid.TryParse(GraphClientId, out _) && !string.IsNullOrEmpty(GraphCertificate)
+                                && !string.IsNullOrEmpty(MailFrom) && !string.IsNullOrEmpty(MailTo);
+
+    public bool Smtp => !string.IsNullOrEmpty(SmtpHost) && !string.IsNullOrEmpty(MailTo);
+
+    public bool AnyChannel => !string.IsNullOrEmpty(WebhookUrl) || Smtp || Microsoft365;
 }
 
 /// <summary>The alarm channels an <see cref="AlarmOptions"/> configures, and a test message over each.</summary>
@@ -37,7 +55,8 @@ public static class AlarmChannels
         ArgumentNullException.ThrowIfNull(options);
         var channels = new List<IAlarmChannel>();
         if (!string.IsNullOrEmpty(options.WebhookUrl)) channels.Add(new WebhookAlarmChannel(http, options.WebhookUrl));
-        if (!string.IsNullOrEmpty(options.SmtpHost) && !string.IsNullOrEmpty(options.MailTo)) channels.Add(new MailAlarmChannel(options));
+        if (options.Microsoft365) channels.Add(new Microsoft365AlarmChannel(new Microsoft365MailClient(http), options));
+        else if (options.Smtp) channels.Add(new MailAlarmChannel(options));
         return channels;
     }
 
@@ -58,7 +77,11 @@ public static class AlarmChannels
             try
             {
                 await channel.SendAsync(vaultName, [test], limit.Token).ConfigureAwait(false);
-                results.Add((channel.Name, null));
+                // Sent, but an app that may send as every mailbox of the tenant is a risk of its own: report it as a failure.
+                results.Add((channel.Name, channel is Microsoft365AlarmChannel m365 && await m365.HasTenantWidePermissionAsync(limit.Token).ConfigureAwait(false)
+                    ? "the test alarm was sent, but Entra grants this app the Microsoft Graph permission Mail.Send, so it may send as every mailbox of the tenant. " +
+                      "Remove that permission from the app registration; the Exchange Online grant for the one mailbox is all the vault needs."
+                    : null));
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
@@ -101,19 +124,23 @@ public sealed class MailAlarmChannel(AlarmOptions options) : IAlarmChannel
 {
     public string Name => "mail";
 
+    public static string Subject(string vaultName, IReadOnlyList<VaultEvent> alarms)
+    {
+        ArgumentNullException.ThrowIfNull(alarms);
+        var worst = alarms.Any(a => a.Severity == AlarmService.Critical) ? "CRITICAL" : alarms.Any(a => a.Severity == AlarmService.Warning) ? "Warning" : "Info";
+        return alarms.Count == 1 ? $"[Vaulty Vault {vaultName}] {worst}: {alarms[0].Kind}" : $"[Vaulty Vault {vaultName}] {worst}: {alarms.Count} messages";
+    }
+
+    public static string Text(IReadOnlyList<VaultEvent> alarms) =>
+        string.Join("\n\n", alarms.Select(a => $"{a.At:u}  {a.Severity.ToUpperInvariant()}  {a.Kind}\n{a.Message}"));
+
     public async Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken)
     {
-        var worst = alarms.Any(a => a.Severity == AlarmService.Critical) ? "CRITICAL" : alarms.Any(a => a.Severity == AlarmService.Warning) ? "Warning" : "Info";
         var message = new MimeMessage();
         message.From.Add(MailboxAddress.Parse(options.MailFrom ?? options.MailTo!));
         message.To.Add(MailboxAddress.Parse(options.MailTo!));
-        message.Subject = alarms.Count == 1
-            ? $"[Vaulty Vault {vaultName}] {worst}: {alarms[0].Kind}"
-            : $"[Vaulty Vault {vaultName}] {worst}: {alarms.Count} messages";
-        message.Body = new TextPart("plain")
-        {
-            Text = string.Join("\n\n", alarms.Select(a => $"{a.At:u}  {a.Severity.ToUpperInvariant()}  {a.Kind}\n{a.Message}")),
-        };
+        message.Subject = Subject(vaultName, alarms);
+        message.Body = new TextPart("plain") { Text = Text(alarms) };
         using var client = new SmtpClient();
         var security = options.SmtpSecurity switch
         {
@@ -129,6 +156,36 @@ public sealed class MailAlarmChannel(AlarmOptions options) : IAlarmChannel
         await client.SendAsync(message, cancellationToken).ConfigureAwait(false);
         await client.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
     }
+}
+
+/// <summary>
+/// Mail through Microsoft Graph as the vault's own app registration, which Exchange Online lets send as one mailbox only.
+/// Separate from Vaulty's mail on purpose: whoever controls Vaulty cannot stop or forge the vault's alarms.
+/// </summary>
+public sealed class Microsoft365AlarmChannel(Microsoft365MailClient client, AlarmOptions options) : IAlarmChannel
+{
+    public string Name => "mail (Microsoft 365)";
+
+    public async Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken)
+    {
+        using var certificate = Certificate();
+        await client.SendAsync(Account(certificate), new Microsoft365MailMessage(options.MailTo!, MailAlarmChannel.Subject(vaultName, alarms), MailAlarmChannel.Text(alarms)),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>True when Entra grants the app Mail.Send, which allows sending as every mailbox of the tenant.</summary>
+    public async Task<bool> HasTenantWidePermissionAsync(CancellationToken cancellationToken)
+    {
+        using var certificate = Certificate();
+        return await client.HasTenantWidePermissionAsync(Account(certificate), cancellationToken).ConfigureAwait(false);
+    }
+
+    private Microsoft365MailAccount Account(System.Security.Cryptography.X509Certificates.X509Certificate2 certificate) =>
+        new(Guid.Parse(options.GraphTenantId!), Guid.Parse(options.GraphClientId!), certificate, options.MailFrom!);
+
+    private System.Security.Cryptography.X509Certificates.X509Certificate2 Certificate() =>
+        System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12(Convert.FromBase64String(options.GraphCertificate!), null,
+            System.Security.Cryptography.X509Certificates.X509KeyStorageFlags.EphemeralKeySet);
 }
 
 /// <summary>

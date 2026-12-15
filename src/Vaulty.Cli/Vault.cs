@@ -403,6 +403,18 @@ public static class VaultSteps
         }
         var alarms = new JsonObject();
         if (a?.Webhook is { } webhook) alarms["WebhookUrl"] = webhook;
+        // Mail through Microsoft 365 is set up on the console (vaulty vault alarm-mail), never from the answers: keep it.
+        if (existing is not null && JsonNode.Parse(existing)?["Vault"]?["Alarms"] is JsonObject old && old["GraphCertificate"] is not null && a is not { Mail: true })
+        {
+            foreach (var key in new[] { "MailFrom", "MailTo", "GraphTenantId", "GraphClientId", "GraphCertificate" })
+            {
+                if (old[key] is { } value) alarms[key] = value.DeepClone();
+            }
+        }
+        if (a is { Microsoft365: true } && alarms["GraphCertificate"] is null)
+        {
+            if (a.MailTo is { } recipient) alarms["MailTo"] = recipient;
+        }
         if (a is { Mail: true })
         {
             alarms["SmtpHost"] = a.SmtpHost;
@@ -478,6 +490,13 @@ public static class VaultSteps
     internal static async Task TestAlarmAsync(InstallContext c, CancellationToken ct)
     {
         if (c.Answers.Alarms is null) return;
+        if (c.Answers.Alarms is { Microsoft365: true } m365)
+        {
+            await c.Log.WriteLineAsync(
+                $"Alarm mail through Microsoft 365 is not connected yet. Run {VaultAlarmMail.Script} on a computer with PowerShell 7, then on this console: " +
+                $"vaulty vault alarm-mail --to {m365.MailTo}").ConfigureAwait(false);
+            if (m365.Webhook is null) return;
+        }
         var result = await c.Shell.RunAsync("runuser", ["-u", VaultPaths.User, "--", VaultPaths.Program, "test-alarm"], cancellationToken: ct).ConfigureAwait(false);
         var lines = Redaction.Apply((result.Output + "\n" + result.Error).Trim());
         await c.Log.WriteLineAsync(result.Succeeded
@@ -503,6 +522,7 @@ public static class VaultSteps
         var a = c.Answers.Alarms;
         var alarm = new List<string>();
         if (a is { Mail: true }) alarm.Add($"mail to {a.MailTo} through {a.SmtpHost}:{a.SmtpPort} ({a.SmtpSecurity})");
+        if (a is { Microsoft365: true }) alarm.Add($"mail to {a.MailTo} through Microsoft 365 (connect it: vaulty vault alarm-mail --to {a.MailTo})");
         if (a?.Webhook is { } hook) alarm.Add($"webhook {new Uri(hook).GetLeftPart(UriPartial.Authority)}");
         var pool = (await c.Shell.RunAsync("zpool", ["list", "-H", "-o", "size,health", VaultPaths.Pool], cancellationToken: ct).ConfigureAwait(false)).Output.Trim().Split('\t');
         var service = (await c.Shell.RunAsync("systemctl", ["is-active", VaultPaths.Service], cancellationToken: ct).ConfigureAwait(false)).Output.Trim();
@@ -658,6 +678,15 @@ public static partial class VaultDoctor
             {
                 if (answers.Environment == "development") lines.Add("alarms: no alarm channel (development)");
                 else findings.Add("the vault has no alarm channel of its own");
+            }
+            // Mail through Microsoft 365 stops on the day its certificate expires.
+            if (AlarmMailConnection.Expiry(alarms) is { } expiry)
+            {
+                if (expiry == DateTimeOffset.MinValue) findings.Add("the certificate for alarm mail through Microsoft 365 is unreadable; run vault-alarm-mail.ps1 and vaulty vault alarm-mail again");
+                else if (expiry - DateTimeOffset.UtcNow < TimeSpan.FromDays(30))
+                {
+                    findings.Add($"the certificate for alarm mail through Microsoft 365 expires on {expiry:yyyy-MM-dd}; remove its app registration, run vault-alarm-mail.ps1 and vaulty vault alarm-mail again");
+                }
             }
             var mode = await Out("stat", "-c", "%a %U %G", VaultPaths.Config).ConfigureAwait(false);
             if (mode != $"640 root {VaultPaths.User}") findings.Add($"{VaultPaths.Config} is {mode}, expected 640 root {VaultPaths.User}");

@@ -62,7 +62,12 @@ public static class VaultServer
                 builder.Services.AddSingleton<IAlarmChannel>(sp =>
                     new WebhookAlarmChannel(sp.GetRequiredService<IHttpClientFactory>().CreateClient("alarms"), options.Alarms.WebhookUrl));
             }
-            if (!string.IsNullOrEmpty(options.Alarms.SmtpHost) && !string.IsNullOrEmpty(options.Alarms.MailTo))
+            if (options.Alarms.Microsoft365)
+            {
+                builder.Services.AddSingleton<IAlarmChannel>(sp => new Microsoft365AlarmChannel(
+                    new Vaulty.Core.Notifications.Microsoft365MailClient(sp.GetRequiredService<IHttpClientFactory>().CreateClient("alarms")), options.Alarms));
+            }
+            else if (options.Alarms.Smtp)
             {
                 builder.Services.AddSingleton<IAlarmChannel>(new MailAlarmChannel(options.Alarms));
             }
