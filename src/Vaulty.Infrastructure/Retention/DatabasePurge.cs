@@ -64,7 +64,7 @@ public sealed class DatabasePurge(NpgsqlDataSource dataSource, IWorkflowHistory?
             {
                 var result = await workflows.EraseAsync(new WorkflowScope(tenantId, objects, restores), cancellationToken).ConfigureAwait(false);
                 (erased, running) = (result.Erased, result.StillRunning);
-                if (result.StillRunning > 0) note = $"{result.StillRunning} workflow run(s) of the tenant still run; the orchestrator removes them after they close.";
+                if (result.StillRunning > 0) note = $"{Core.Text.Units.Count(result.StillRunning, "workflow run")} of the tenant still {(result.StillRunning == 1 ? "runs" : "run")}; the orchestrator removes them after they close.";
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -221,7 +221,7 @@ public static class OrphanCheck
             {
                 var tables = own.Select(o => $"{o.Table}.{o.Column}").Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
                 await Alerts.RaiseAsync(session, null, null, AlertKind, "critical",
-                    $"The database holds {own.Sum(o => o.Rows)} row(s) of a tenant or protected object that no longer exists ({string.Join(", ", tables)}). " +
+                    $"The database holds {Core.Text.Units.Count(own.Sum(o => o.Rows), "row")} of a tenant or protected object that no longer exists ({string.Join(", ", tables)}). " +
                     "Run vaulty doctor on the Vaulty host and report it.",
                     new { tables = own.Select(o => new { table = o.Table, column = o.Column, rows = o.Rows }) }, cancellationToken).ConfigureAwait(false);
                 alerted++;

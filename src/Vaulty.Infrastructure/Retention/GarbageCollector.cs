@@ -302,7 +302,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
                 remaining++;
             }
         }
-        if (remaining > 0) return (false, $"{remaining} object(s) of the tenant are still locked in storage; its database rows follow once they are gone.");
+        if (remaining > 0) return (false, $"{Core.Text.Units.Count(remaining, "object")} of the tenant {(remaining == 1 ? "is" : "are")} still locked in storage; its database rows follow once they are gone.");
 
         await using (var session = await OrganizationSession.BeginAsync(dataSource, organizationId, cancellationToken).ConfigureAwait(false))
         {
@@ -524,7 +524,7 @@ public sealed class GarbageCollector(NpgsqlDataSource dataSource, IBackupStorage
             new { run = runId, key_versions = versions, objects_left_on_vault = remaining }, cancellationToken).ConfigureAwait(false);
         await session.CommitAsync(cancellationToken).ConfigureAwait(false);
         keys.Forget(tenantId);
-        return (true, remaining > 0 ? $"{remaining} object(s) of the tenant are still on the vault; they can no longer be decrypted." : null);
+        return (true, remaining > 0 ? $"{Core.Text.Units.Count(remaining, "object")} of the tenant {(remaining == 1 ? "is" : "are")} still on the vault; they can no longer be decrypted." : null);
     }
 
     private async Task<GcReport> RefuseAsync(Guid organizationId, Guid runId, bool dryRun, string reason, CancellationToken cancellationToken)

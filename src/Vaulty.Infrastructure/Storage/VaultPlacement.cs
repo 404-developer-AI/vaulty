@@ -655,11 +655,9 @@ public sealed class VaultPlacement(NpgsqlDataSource dataSource, StorageClientFac
             : null;
     }
 
-    private static string Percent(double fraction) => (fraction * 100).ToString("0", CultureInfo.InvariantCulture) + " %";
+    private static string Percent(double fraction) => Core.Text.Units.Percent(fraction);
 
-    private static string Size(long bytes) => bytes >= 1L << 40
-        ? (bytes / (double)(1L << 40)).ToString("0.0", CultureInfo.InvariantCulture) + " TiB"
-        : (bytes / (double)(1L << 30)).ToString("0.0", CultureInfo.InvariantCulture) + " GiB";
+    private static string Size(long bytes) => Core.Text.Units.Size(bytes);
 }
 
 /// <summary>

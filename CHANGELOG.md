@@ -267,6 +267,12 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- The vault row on the storage page shows the newest vault test, the daily one included, instead of the last test by
+  hand.
+- An alarm channel that fails on a secure connection says why: the server's certificate is self-signed, expired or not
+  for that host, or the server does not speak TLS on that port; a refused user name or password is named as well.
+- One way of writing sizes, percentages and counts, in the portal and in the vault's own alarms: binary units, "12 %",
+  and "1 object" or "36 objects" instead of "object(s)".
 - A vault seals its objects again. The storage service's system call filter blocked `capset` and the setuid family,
   which makes systemd force no-new-privileges on the service; the kernel then withholds the seal helper's file
   capability, so no object got the immutable flag although the helper held its capability. The filter now blocks the

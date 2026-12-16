@@ -43,7 +43,7 @@ switch (command)
         if (sealer.Enabled && app.Services.GetRequiredService<MetadataStore>().Totals().Unsealed is > 0 and var unsealed)
         {
             app.Services.GetRequiredService<AlarmService>().Raise(AlarmService.Critical, "seal-failed",
-                $"{unsealed} object(s) could not get the immutable flag; the seal helper fails (see the service log and vaulty doctor).");
+                $"{Vaulty.Core.Text.Units.Count(unsealed, "object")} could not get the immutable flag; the seal helper fails (see the service log and vaulty doctor).");
         }
         logger.LogInformation("Vaulty Vault {Version} listening on {Address}:{Port}, server certificate {Thumbprint}",
             ProductInfo.Version, options.ListenAddress, options.Port, CertificateThumbprint.Of(certificate));

@@ -77,9 +77,16 @@
             </tbody>
         </MudSimpleTable>
         <div class="mt-3">
-            @if (paired.Ready)
+            @if (paired.Ready && LatestTest(paired) is var (testedAt, passed))
             {
-                <span class="vy-status succeeded">Connection test passed @Time.Absolute(paired.LastTest!.TestedAt)</span>
+                @if (passed)
+                {
+                    <span class="vy-status succeeded">Connection test passed @Time.Absolute(testedAt)</span>
+                }
+                else
+                {
+                    <span class="vy-status failed">The test of @Time.Absolute(testedAt) failed; see below</span>
+                }
             }
             else
             {
@@ -148,7 +155,7 @@
             var usedPercent = st.TotalBytes > 0 ? 100.0 * (st.TotalBytes - st.FreeBytes) / st.TotalBytes : 0;
             <MudSimpleTable Dense="true" Elevation="0" Class="mt-3">
                 <tbody>
-                    <tr><td>Capacity</td><td>@Size(st.TotalBytes - st.FreeBytes) of @Size(st.TotalBytes) used (@usedPercent.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)%), @Size(st.FreeBytes) free</td></tr>
+                    <tr><td>Capacity</td><td>@Size(st.TotalBytes - st.FreeBytes) of @Size(st.TotalBytes) used (@Vaulty.Core.Text.Units.Percent(usedPercent / 100)), @Size(st.FreeBytes) free</td></tr>
                     <tr><td>Backup data</td><td>@st.Objects.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) objects, @Size(st.Bytes), @st.Tenants @(st.Tenants == 1 ? "tenant" : "tenants")</td></tr>
                     <tr><td>Pool</td><td>
                         @if (st.Pool is { } pool)
@@ -794,7 +801,7 @@ else if (_settings is { } current)
         }
     }
 
-    private static string Pct(double fraction) => (fraction * 100).ToString("0", System.Globalization.CultureInfo.InvariantCulture) + " %";
+    private static string Pct(double fraction) => Vaulty.Core.Text.Units.Percent(fraction);
 
     private static string LevelLabel(VaultFillLevel level) => level switch
     {
@@ -1024,6 +1031,13 @@ else if (_settings is { } current)
     }
 
     private string DailyTime(DateTimeOffset at) => Time.Absolute(at);
+
+    // The last test of the vaults, by hand or the daily one, whichever is newer. The daily test never changes the storage
+    // settings, so the test by hand alone would show an old date.
+    private (DateTimeOffset At, bool Passed) LatestTest(StorageSettings settings) =>
+        _dailyTest is { } daily && (settings.LastTest is null || daily.TestedAt > settings.LastTest.TestedAt)
+            ? (daily.TestedAt, daily.Passed)
+            : (settings.LastTest!.TestedAt, true);
 
     private async Task<bool> ConfirmedAsync()
     {

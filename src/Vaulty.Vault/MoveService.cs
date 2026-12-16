@@ -358,7 +358,7 @@ public sealed class MoveService(MetadataStore metadata, FileObjectStore store, P
             }
             if (metadata.ImportClaims(move.Tenant, page.Items) is { Count: > 0 } missing)
             {
-                throw new MoveTransientException($"{missing.Count} claimed object(s) are not here yet, such as {missing[0]}.");
+                throw new MoveTransientException($"{Core.Text.Units.Count(missing.Count, "claimed object")} {(missing.Count == 1 ? "is" : "are")} not here yet, such as {missing[0]}.");
             }
             foreach (var c in page.Items) digest.Claim(c.Key, c.ProtectedObjectId, c.RetainUntilMs);
             if (page.Next is null) break;

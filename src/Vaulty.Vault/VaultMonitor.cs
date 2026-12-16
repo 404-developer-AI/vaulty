@@ -1,3 +1,4 @@
+using Vaulty.Core.Text;
 using System.Globalization;
 
 namespace Vaulty.Vault;
@@ -136,7 +137,7 @@ public sealed class VaultMonitor(
         metadata.SetSetting(DiskLevelSetting, level.ToString(CultureInfo.InvariantCulture));
         if (level > previous)
         {
-            alarms.Raise(level >= 90 ? AlarmService.Critical : AlarmService.Warning, "disk-usage", $"The object storage is {used}% full.");
+            alarms.Raise(level >= 90 ? AlarmService.Critical : AlarmService.Warning, "disk-usage", $"The object storage is {Units.Percent(used)} full.");
         }
     }
 
@@ -167,7 +168,7 @@ public sealed class VaultMonitor(
             metadata.SetSetting(ScrubSetting, scan);
             alarms.Raise(status.ScrubErrors > 0 ? AlarmService.Critical : AlarmService.Warning, "scrub-errors",
                 status.ScrubErrors > 0
-                    ? $"The scrub of the storage pool found {status.ScrubErrors} error(s) it could not repair ({scan}). Run zpool status -v on the console."
+                    ? $"The scrub of the storage pool found {Units.Count(status.ScrubErrors, "error")} it could not repair ({scan}). Run zpool status -v on the console."
                     : $"The scrub of the storage pool repaired damaged data from parity ({scan}). A disk may be failing: check zpool status on the console.");
         }
         var devices = string.Join(", ", status.DeviceErrors);
@@ -209,7 +210,7 @@ public sealed class VaultMonitor(
         if (fresh.Count > 0)
         {
             alarms.Raise(AlarmService.Critical, "zfs-snapshot-deleted",
-                $"{fresh.Count} ZFS snapshot(s) of the vault were deleted outside its own schedule: {string.Join(", ", fresh.Take(10))}{(fresh.Count > 10 ? ", ..." : "")}. " +
+                $"{Units.Count(fresh.Count, "ZFS snapshot")} of the vault {(fresh.Count == 1 ? "was" : "were")} deleted outside its own schedule: {string.Join(", ", fresh.Take(10))}{(fresh.Count > 10 ? ", ..." : "")}. " +
                 "Only someone with root on the vault can do this; check who signed in on the console.");
         }
         if (fresh.Count > 0 || missing.Count != reported.Count)
@@ -264,16 +265,16 @@ public sealed class VaultMonitor(
         var (objects, bytes, unsealed) = metadata.Totals();
         var problems = new List<string>();
         if (clock.Suspicion is { } suspicion) problems.Add($"the clock is not trusted ({suspicion})");
-        if (pending > 0) problems.Add($"{pending} release(s) pending");
-        if (removals > 0) problems.Add($"{removals} alarm channel(s) about to be removed");
+        if (pending > 0) problems.Add($"{Units.Count(pending, "release")} pending");
+        if (removals > 0) problems.Add($"{Units.Count(removals, "alarm channel")} about to be removed");
         if (!alarms.HasChannel) problems.Add("no alarm channel: add one in Vaulty under Settings > Storage");
-        if (unsealed > 0) problems.Add($"{unsealed} object(s) without the immutable flag");
+        if (unsealed > 0) problems.Add($"{Units.Count(unsealed, "object")} without the immutable flag");
         if (_poolHealth is { } health && health != "ONLINE") problems.Add($"the storage pool is {health}");
         if (_scrub is { HasErrors: true }) problems.Add("the storage pool reports errors (see zpool status)");
-        if (_missingSnapshots > 0) problems.Add($"{_missingSnapshots} ZFS snapshot(s) deleted outside the schedule");
+        if (_missingSnapshots > 0) problems.Add($"{Units.Count(_missingSnapshots, "ZFS snapshot")} deleted outside the schedule");
         var used = DiskUsedPercent();
-        if (used >= DiskLevels[^1]) problems.Add($"storage {used}% full");
-        var summary = $"{objects} objects, {bytes / (1024.0 * 1024 * 1024):0.0} GiB, storage {used}% full.";
+        if (used >= DiskLevels[^1]) problems.Add($"storage {Units.Percent(used)} full");
+        var summary = $"{Units.Count(objects, "object")}, {Units.Size(bytes)}, storage {Units.Percent(used)} full.";
         if (problems.Count == 0) alarms.Raise(AlarmService.Info, "daily-all-is-well", $"All is well. {summary}");
         else alarms.Raise(AlarmService.Warning, "daily-attention", $"Needs attention: {string.Join("; ", problems)}. {summary}");
     }

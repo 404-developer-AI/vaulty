@@ -174,7 +174,7 @@ public sealed class AccessAdministration(NpgsqlDataSource dataSource, AccessServ
             "SELECT name, built_in, (SELECT count(*)::int FROM vaulty.role_assignments a WHERE a.role_id = r.id) FROM vaulty.roles r WHERE id = @roleId",
             new { roleId }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false) ?? throw new AccessException("The role does not exist.");
         if (role.BuiltIn) throw new AccessException($"{role.Name} is built in and cannot be deleted.");
-        if (role.Holders > 0) throw new AccessException($"{role.Name} is held by {role.Holders} user(s). Take it away from them first.");
+        if (role.Holders > 0) throw new AccessException($"{role.Name} is held by {Core.Text.Units.Count(role.Holders, "user")}. Take it away from them first.");
         await session.Connection.ExecuteAsync(new CommandDefinition("DELETE FROM vaulty.roles WHERE id = @roleId", new { roleId }, session.Transaction,
             cancellationToken: cancellationToken)).ConfigureAwait(false);
         await AuditLog.WriteAsync(session, $"user:{actor.UserId}", "role.deleted", $"role:{roleId}", new { name = role.Name }, cancellationToken).ConfigureAwait(false);

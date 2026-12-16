@@ -280,11 +280,32 @@ public sealed class AlarmService(MetadataStore metadata, TimeProvider clock, IEn
         return pending.Count;
     }
 
+    /// <summary>
+    /// Why a secure connection failed, in words an administrator can act on. The vault never accepts a certificate it does
+    /// not trust; a self-signed relay is fixed on the relay, or by using another channel.
+    /// </summary>
+    private static string TlsReason(SslHandshakeException error)
+    {
+        if (error.ServerCertificate is not { } certificate)
+        {
+            return "no secure connection: the server does not speak TLS on this port, or the security setting (starttls or ssl) is wrong";
+        }
+        using var server = new System.Security.Cryptography.X509Certificates.X509Certificate2(certificate);
+        var subject = server.GetNameInfo(System.Security.Cryptography.X509Certificates.X509NameType.SimpleName, false);
+        var problem = server.NotAfter.ToUniversalTime() < DateTime.UtcNow ? $"it expired on {server.NotAfter.ToUniversalTime():yyyy-MM-dd}"
+            : server.Subject == server.Issuer ? "it is self-signed"
+            : "it is not issued by a trusted authority, or not for this host name";
+        return $"the server's certificate ({subject}) is not trusted: {problem}. Give the server a trusted certificate, or use another alarm channel";
+    }
+
     /// <summary>The first line of an error, with what lies beneath a connection failure.</summary>
     public static string Reason(Exception error)
     {
         ArgumentNullException.ThrowIfNull(error);
         if (error is OperationCanceledException) return "no answer in time";
+        if (error is SslHandshakeException tls) return TlsReason(tls);
+        if (error is AuthenticationException) return "the mail server refused the user name or password";
+        if (error is System.Net.Sockets.SocketException socket) return $"cannot connect: {socket.Message}";
         var message = error.Message.Split('\n')[0].Trim();
         return error.InnerException is { } inner && error is HttpRequestException ? $"{message} {inner.Message.Split('\n')[0].Trim()}" : message;
     }

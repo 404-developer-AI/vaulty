@@ -64,7 +64,7 @@ public sealed class ShredService(MetadataStore metadata, FileObjectStore store, 
             return (ShredOutcome.Waiting, e.Message);
         }
         alarms.Raise(AlarmService.Critical, "tenant-shredded",
-            $"Tenant {tenant} was shredded at the request of {requestedBy}: {deleted} key file(s) deleted{(keyVolumes.Enabled ? ", key volume and its snapshots destroyed" : "")}.");
+            $"Tenant {tenant} was shredded at the request of {requestedBy}: {Core.Text.Units.Count(deleted, "key file")} deleted{(keyVolumes.Enabled ? ", key volume and its snapshots destroyed" : "")}.");
         return (ShredOutcome.Shredded, "");
     }
 }

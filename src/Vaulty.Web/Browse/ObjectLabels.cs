@@ -88,12 +88,5 @@ public static class ObjectLabels
     };
 
     /// <summary>A size in binary units, the same on every page: storage, backup data, jobs and items.</summary>
-    public static string Size(long bytes) => bytes switch
-    {
-        < 1024 => $"{bytes} B",
-        < 1L << 20 => (bytes / 1024.0).ToString("0", CultureInfo.InvariantCulture) + " KiB",
-        < 1L << 30 => (bytes / (double)(1L << 20)).ToString("0.0", CultureInfo.InvariantCulture) + " MiB",
-        < 1L << 40 => (bytes / (double)(1L << 30)).ToString("0.0", CultureInfo.InvariantCulture) + " GiB",
-        _ => (bytes / (double)(1L << 40)).ToString("0.0", CultureInfo.InvariantCulture) + " TiB",
-    };
+    public static string Size(long bytes) => Core.Text.Units.Size(bytes);
 }
