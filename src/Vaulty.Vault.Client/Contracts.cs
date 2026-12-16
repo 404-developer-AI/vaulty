@@ -17,6 +17,31 @@ public sealed record StatusDto(string Version, long Objects, long Bytes, long Un
 
 public sealed record EventDto(long Id, DateTimeOffset At, string Severity, string Kind, string Message, bool Alarm, DateTimeOffset? SentAt);
 
+// ---- the vault's own alarm channels
+
+/// <summary>One alarm channel of a vault.</summary>
+/// <param name="Id">For a channel from the portal its id; for one set on the console a fixed key (console:webhook, console:mail, ...).</param>
+/// <param name="Source">console (set in vault.json, out of the portal's reach) or portal.</param>
+/// <param name="Format">json, slack or teams for a webhook from the portal.</param>
+/// <param name="Target">Where it goes, without the path that may hold the receiver's token.</param>
+/// <param name="RemovalEffectiveAt">When a removal asked for takes effect; it keeps receiving alarms until then.</param>
+public sealed record AlarmChannelDto(string Id, string Name, string Source, string? Format, string? Target, DateTimeOffset? AddedAt, string? AddedBy,
+    DateTimeOffset? RemovalEffectiveAt, DateTimeOffset? LastSentAt, string? LastError, DateTimeOffset? LastErrorAt);
+
+/// <param name="RemovalWaitDays">How long a removal waits: the waiting period for releases.</param>
+public sealed record AlarmChannelsDto(IReadOnlyList<AlarmChannelDto> Channels, int RemovalWaitDays);
+
+/// <param name="Format">json, slack or teams.</param>
+public sealed record AddAlarmChannelRequest(string Name, string Url, string Format);
+
+/// <param name="Secret">The key the vault signs JSON alarms with (base64), returned only here.</param>
+public sealed record AddedAlarmChannelDto(AlarmChannelDto Channel, string Secret);
+
+public sealed record AlarmTestResultDto(string Id, string Name, bool Delivered, string? Error);
+
+/// <summary>Why the vault refused an alarm channel.</summary>
+public sealed record AlarmChannelRefusalDto(string Error, string Message);
+
 public sealed record CommitSnapshotRequest(Guid SnapshotId, DateTimeOffset RetainUntil, IReadOnlyList<string> Keys);
 
 public sealed record TouchRequest(DateTimeOffset RetainUntil, IReadOnlyList<string> Keys);

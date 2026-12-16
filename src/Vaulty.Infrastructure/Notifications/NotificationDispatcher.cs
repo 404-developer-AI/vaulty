@@ -100,11 +100,18 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, IWebhook
             created += (int)await session.Connection.ExecuteScalarAsync<long>(new CommandDefinition(
                 """
                 WITH pending AS (
-                    SELECT id, kind FROM vaulty.notification_events WHERE dispatched_at IS NULL ORDER BY created_at LIMIT 500 FOR UPDATE SKIP LOCKED
+                    SELECT id, kind, tenant_id, coalesce(severity, 'warning') AS severity
+                      FROM vaulty.notification_events WHERE dispatched_at IS NULL ORDER BY created_at LIMIT 500 FOR UPDATE SKIP LOCKED
                 ), deliveries AS (
+                    -- A webhook gets an event it subscribed to, of at least its least severity, and about one of its customers. A
+                    -- webhook for every customer also gets the events that are about no customer (the platform, the vaults).
                     INSERT INTO vaulty.webhook_deliveries (id, organization_id, webhook_id, event_id, next_attempt_at)
                     SELECT gen_random_uuid(), w.organization_id, w.id, p.id, @now
                       FROM pending p JOIN vaulty.webhooks w ON w.enabled AND p.kind = ANY(w.events)
+                       AND (CASE p.severity WHEN 'critical' THEN 2 WHEN 'warning' THEN 1 ELSE 0 END)
+                           >= (CASE w.min_severity WHEN 'critical' THEN 2 WHEN 'warning' THEN 1 ELSE 0 END)
+                       AND (w.customer_ids IS NULL
+                            OR EXISTS (SELECT 1 FROM vaulty.tenants t WHERE t.id = p.tenant_id AND t.customer_id = ANY(w.customer_ids)))
                     ON CONFLICT (webhook_id, event_id) DO NOTHING
                     RETURNING 1
                 ), marked AS (
@@ -118,7 +125,7 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, IWebhook
     }
 
     private sealed record Due(Guid Id, Guid WebhookId, string Url, Guid EventId, string Kind, DateTime CreatedAt, Guid? TenantId, Guid? ObjectId, string Payload,
-        int Attempts);
+        int Attempts, string Format, string? Severity, string? CustomerName, string? TenantName, string? ObjectName);
 
     public async Task<int> DeliverWebhooksAsync(CancellationToken cancellationToken = default)
     {
@@ -141,14 +148,20 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, IWebhook
                     UPDATE vaulty.webhook_deliveries d SET next_attempt_at = @lease FROM claimed c, vaulty.webhooks w, vaulty.notification_events e
                      WHERE d.id = c.id AND w.id = d.webhook_id AND e.id = d.event_id
                     RETURNING d.id, d.webhook_id, w.url, e.id AS event_id, e.kind, e.created_at, e.tenant_id, e.protected_object_id AS object_id,
-                              e.payload::text AS payload, d.attempts
+                              e.payload::text AS payload, d.attempts, w.format, e.severity,
+                              (SELECT cu.name FROM vaulty.tenants t JOIN vaulty.customers cu ON cu.id = t.customer_id WHERE t.id = e.tenant_id) AS customer_name,
+                              (SELECT t.display_name FROM vaulty.tenants t WHERE t.id = e.tenant_id) AS tenant_name,
+                              (SELECT o.display_name FROM vaulty.protected_objects o WHERE o.id = e.protected_object_id) AS object_name
                     """, new { now, lease = now.AddMinutes(5) }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false)).ToList();
                 await session.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
             foreach (var d in due)
             {
                 using var secret = await secrets.GetAsync(WebhookService.SecretName(d.WebhookId), cancellationToken).ConfigureAwait(false);
-                var body = WebhookBody.Create(d.EventId, d.Kind, new DateTimeOffset(DateTime.SpecifyKind(d.CreatedAt, DateTimeKind.Utc)), d.TenantId, d.ObjectId, d.Payload);
+                var body = d.Format is WebhookFormats.Slack or WebhookFormats.Teams
+                    ? ChatMessages.Body(d.Format, WebhookChat.Message(d.Kind, d.Severity, d.Payload, d.CustomerName, d.TenantName, d.ObjectName,
+                        d.TenantId is { } t ? Link($"/tenants/{t}") : d.Kind.StartsWith("vault.", StringComparison.Ordinal) || d.Kind == NotificationKinds.VaultTestFailed ? Link("/settings/storage") : Link("/")))
+                    : WebhookBody.Create(d.EventId, d.Kind, new DateTimeOffset(DateTime.SpecifyKind(d.CreatedAt, DateTimeKind.Utc)), d.TenantId, d.ObjectId, d.Payload);
                 var result = secret is null
                     ? new WebhookResult(false, null, "The signing secret of this webhook is missing; create a new secret.")
                     : await webhooks.SendAsync(new Uri(d.Url), d.Kind, d.Id, body, secret.Reveal().ToArray(), timeout, cancellationToken).ConfigureAwait(false);
@@ -371,5 +384,36 @@ public static class DigestMail
             .Select(s => $"{totals[s]} {Protection.Label(s).ToLowerInvariant()}");
         var joined = string.Join(", ", parts);
         return joined.Length == 0 ? "No protected objects yet." : joined;
+    }
+}
+
+/// <summary>A notification event as a Slack or Teams message: what happened, where, and a link to the page in Vaulty.</summary>
+public static class WebhookChat
+{
+    public static ChatMessage Message(string kind, string? severity, string payloadJson, string? customer, string? tenant, string? objectName, string link)
+    {
+        ArgumentNullException.ThrowIfNull(kind);
+        string? message = null;
+        string? vault = null;
+        try
+        {
+            using var json = System.Text.Json.JsonDocument.Parse(string.IsNullOrEmpty(payloadJson) ? "{}" : payloadJson);
+            if (json.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object)
+            {
+                if (json.RootElement.TryGetProperty("message", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String) message = m.GetString();
+                if (json.RootElement.TryGetProperty("vault", out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String) vault = v.GetString();
+            }
+        }
+        catch (System.Text.Json.JsonException)
+        {
+        }
+        var description = NotificationKinds.All.FirstOrDefault(k => k.Kind == kind).Description ?? kind;
+        var title = kind == "webhook.test" ? "Test message from Vaulty"
+            : message is not null ? AlertMail.Subject(message)
+            : objectName is not null ? $"{description}: {objectName}"
+            : description;
+        var context = string.Join(" · ", new[] { customer, tenant, objectName, vault is null ? null : $"vault {vault}" }.Where(p => !string.IsNullOrWhiteSpace(p)));
+        var text = kind == "webhook.test" ? "This channel receives Vaulty's notifications." : message ?? description + ".";
+        return new ChatMessage(severity ?? NotificationKinds.DefaultSeverity(kind), title, context, text, link);
     }
 }

@@ -219,6 +219,21 @@ All notable changes to this project are documented in this file. The format foll
   shows the outcome. A failed check (a vault out of reach, or a role that may do more than it should, such as a worker
   that can delete) raises one critical alert until a test passes; a test by hand counts too. The outcome is kept apart
   from the storage settings, so a vault that is briefly out of reach never stops backups from being planned.
+- Vault alarms through webhooks set in the portal. Under Settings > Storage each vault lists its alarm channels with
+  their last delivery and their last error, sends a test alarm on request, and takes new webhooks (signed JSON, Slack
+  or Microsoft Teams, https only, at most five). The vault keeps and sends to them itself, so Vaulty never holds back
+  an alarm: adding one works at once and is announced over every channel; removing one that has delivered waits as
+  long as a release, is announced as critical and reminded daily, can be withdrawn, and never takes effect on a
+  suspicious clock. Channels in `vault.json` are out of the portal's reach. `vaulty vault alarm-channels` lists them on
+  the vault, and `vaulty doctor` reports a vault without a channel and each channel that fails.
+- Vault events in Vaulty's own webhooks: every vault alarm (`vault.alarm`), the vault's daily status (`vault.daily`), a
+  vault Vaulty has not reached for 15 minutes (`vault.unreachable`, also an alert) and a failed daily vault test
+  (`storage.vault_test`).
+- Webhooks choose their format (signed JSON, Slack or Microsoft Teams with a readable message and a link to the page in
+  Vaulty), the least severity they receive (everything, warnings and critical, or critical only) and their customers
+  (every customer, or chosen ones; events about the platform and the vaults go to webhooks for every customer). An
+  existing webhook can be changed without a new secret. Every event now carries a severity; a restore or export says
+  what it restored and is critical when it failed.
 
 ### Changed
 
@@ -246,6 +261,9 @@ All notable changes to this project are documented in this file. The format foll
   protected object), its name is shown without the address in brackets.
 - Counts read in the singular when there is one ("1 customer", "1 tenant"); the tenant tile "Oldest latest snapshot" is
   now "Least recent backup".
+
+- A vault no longer needs an alarm channel in its answers file; the installer and `vaulty doctor` point to the portal
+  when it has none. The storage page says "Not delivered yet" instead of "Not sent yet" and names failing channels.
 
 ### Fixed
 

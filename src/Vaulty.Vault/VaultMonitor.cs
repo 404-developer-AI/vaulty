@@ -10,7 +10,8 @@ namespace Vaulty.Vault;
 /// </summary>
 public sealed class VaultMonitor(
     TrustedClock clock, ReleaseService releases, AlarmService alarms, MetadataStore metadata, ITimeServerClient timeServers,
-    VaultOptions options, IPoolInspector pools, ILogger<VaultMonitor> logger, ILoginWatcher? logins = null, IDiskSpace? disk = null) : BackgroundService
+    VaultOptions options, IPoolInspector pools, ILogger<VaultMonitor> logger, ILoginWatcher? logins = null, IDiskSpace? disk = null,
+    AlarmChannelService? alarmChannels = null) : BackgroundService
 {
     public const int MinimumAgreeingTimeServers = 3;
     private static readonly TimeSpan TimeServerInterval = TimeSpan.FromHours(1);
@@ -58,7 +59,8 @@ public sealed class VaultMonitor(
             if (clock.StartupFinding is { } startup) alarms.Raise(AlarmService.Critical, startup.Kind, startup.Message);
             if (!alarms.HasChannel)
             {
-                alarms.Raise(AlarmService.Warning, "no-alarm-channel", "No alarm channel is configured: the vault cannot warn anyone.", alarm: false);
+                alarms.Raise(AlarmService.Warning, "no-alarm-channel",
+                    "No alarm channel is configured: the vault cannot warn anyone. Add one in Vaulty under Settings > Storage.", alarm: false);
             }
         }
 
@@ -75,6 +77,7 @@ public sealed class VaultMonitor(
         }
 
         releases.ApplyDue(clock);
+        alarmChannels?.ApplyDue(clock);
         CheckDisk();
         await CheckPoolAsync(cancellationToken).ConfigureAwait(false);
         await CheckScrubAsync(cancellationToken).ConfigureAwait(false);
@@ -256,11 +259,14 @@ public sealed class VaultMonitor(
     private void DailyStatus()
     {
         releases.Remind();
+        var removals = alarmChannels?.Remind().Count ?? 0;
         var pending = metadata.ListReleases(pendingOnly: true).Count;
         var (objects, bytes, unsealed) = metadata.Totals();
         var problems = new List<string>();
         if (clock.Suspicion is { } suspicion) problems.Add($"the clock is not trusted ({suspicion})");
         if (pending > 0) problems.Add($"{pending} release(s) pending");
+        if (removals > 0) problems.Add($"{removals} alarm channel(s) about to be removed");
+        if (!alarms.HasChannel) problems.Add("no alarm channel: add one in Vaulty under Settings > Storage");
         if (unsealed > 0) problems.Add($"{unsealed} object(s) without the immutable flag");
         if (_poolHealth is { } health && health != "ONLINE") problems.Add($"the storage pool is {health}");
         if (_scrub is { HasErrors: true }) problems.Add("the storage pool reports errors (see zpool status)");

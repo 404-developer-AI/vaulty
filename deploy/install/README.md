@@ -146,8 +146,14 @@ sudo bash get-vaulty.sh --answers /root/vault-answers.yaml
 Start from `vault-answers.example.yaml`. The disks must be whole and empty (`wipefs -a` clears old signatures), their
 number a multiple of the group width (six by default: one RAID-Z2 group per six disks), and the system disk is never
 one of them. `listen_address` is the vault's address on the storage network, `allow_from` the address or network of
-the Vaulty host; nothing else can reach the vault. A vault needs its own alarm channel, mail or an `https://` webhook,
-that does not depend on Vaulty.
+the Vaulty host; nothing else can reach the vault. A vault needs its own alarm channel that does not depend on Vaulty.
+The simplest is a webhook added in the portal after pairing (Settings > Storage > Alarm channels): JSON signed like
+Vaulty's own webhooks, or a message in a Slack or Microsoft Teams channel. The vault keeps these channels and sends to
+them itself, so the Vaulty host never sees or holds back an alarm. Adding one works at once and is announced over
+every channel; removing one waits as long as a release (`release-wait`), is announced every day until then and can be
+withdrawn, so whoever takes over the Vaulty host cannot silently cut the vault off. Mail and a webhook set in the
+answers file below are kept in `vault.json` and are out of the portal's reach. `vaulty vault alarm-channels` lists
+every channel with its last delivery or its error, and `vaulty doctor` reports a channel that fails.
 
 Mail through Microsoft 365 (recommended over SMTP) uses an app registration of the vault's own, separate from the one
 the Vaulty portal sends with, so whoever controls the Vaulty host cannot silence or forge the vault's alarms. The app
@@ -177,8 +183,9 @@ What the installer sets up:
   several NTP sources, SSH off.
 
 At the end the installer sends a test alarm over every alarm channel and says whether it went out; check that it
-arrived. `vaulty vault test-alarm` sends another one, for instance after changing the channel in
-`/etc/vaulty-vault/vault.json` and restarting `vaulty-vault`. Then the console shows a pairing code; enter it in the
+arrived. Without a channel in the answers file the installer says so; add one in the portal right after pairing.
+`vaulty vault test-alarm` (or "Send a test alarm" in the portal) sends another one, for instance after changing the
+channel in `/etc/vaulty-vault/vault.json` and restarting `vaulty-vault`. Then the console shows a pairing code; enter it in the
 Vaulty portal to pair the vault. A new code is made on the
 console with `vaulty vault pair`. Maintenance happens on the console only: `vaulty status`, `vaulty doctor`,
 `vaulty update` (with automatic rollback) and `vaulty vault events | releases | clock | release-wait | clients`.
@@ -214,7 +221,7 @@ vaulty master-key restore
 vaulty db backup-now | verify | restore --target-time <ts>
 vaulty logs [unit] [--since <ts>]
 vaulty uninstall [--purge --confirm <hostname>]
-vaulty vault pair | events [n] | releases | clock | release-wait | clients | identity | peers | moves | test-alarm | alarm-mail | snapshot   (on a vault)
+vaulty vault pair | events [n] | releases | clock | release-wait | clients | identity | peers | moves | alarm-channels | test-alarm | alarm-mail | snapshot   (on a vault)
 ```
 
 The installer puts `vaulty` on root's PATH as a link `/usr/local/bin/vaulty` to `/opt/vaulty/current/bin/vaulty`.

@@ -45,6 +45,9 @@ public sealed class AlarmOptions
     public bool Smtp => !string.IsNullOrEmpty(SmtpHost) && !string.IsNullOrEmpty(MailTo);
 
     public bool AnyChannel => !string.IsNullOrEmpty(WebhookUrl) || Smtp || Microsoft365;
+
+    /// <summary>Only for development and tests: lets alarm webhooks added from the portal reach http and private addresses.</summary>
+    public bool AllowPrivateWebhooks { get; set; }
 }
 
 /// <summary>The alarm channels an <see cref="AlarmOptions"/> configures, and a test message over each.</summary>
@@ -98,12 +101,17 @@ public interface IAlarmChannel
 {
     string Name { get; }
 
+    /// <summary>The stable name its delivery status is kept under.</summary>
+    string Key => Name;
+
     Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken);
 }
 
 public sealed class WebhookAlarmChannel(HttpClient http, string url) : IAlarmChannel
 {
     public string Name => "webhook";
+
+    public string Key => "console:webhook";
 
     public async Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken)
     {
@@ -123,6 +131,8 @@ public sealed class WebhookAlarmChannel(HttpClient http, string url) : IAlarmCha
 public sealed class MailAlarmChannel(AlarmOptions options) : IAlarmChannel
 {
     public string Name => "mail";
+
+    public string Key => "console:mail";
 
     public static string Subject(string vaultName, IReadOnlyList<VaultEvent> alarms)
     {
@@ -166,6 +176,8 @@ public sealed class Microsoft365AlarmChannel(Microsoft365MailClient client, Alar
 {
     public string Name => "mail (Microsoft 365)";
 
+    public string Key => "console:microsoft365";
+
     public async Task SendAsync(string vaultName, IReadOnlyList<VaultEvent> alarms, CancellationToken cancellationToken)
     {
         using var certificate = Certificate();
@@ -190,9 +202,10 @@ public sealed class Microsoft365AlarmChannel(Microsoft365MailClient client, Alar
 
 /// <summary>
 /// The vault's own log and alarms. Every event is written to the log first (the metadata database); alarms are then sent
-/// over every configured channel from that log, so an alarm that could not be sent is sent at the next attempt.
-/// Repeating alarms of one kind (refused certificates, refused deletions) are limited to one per hour; the rest is
-/// still logged.
+/// over every channel from that log: the channels set on the console and the webhooks added from the portal. An alarm
+/// that no channel could take is sent again at the next attempt. Each channel's last delivery and last error are kept, so
+/// a broken channel shows in the portal. Repeating alarms of one kind (refused certificates, refused deletions) are
+/// limited to one per hour; the rest is still logged.
 /// </summary>
 public sealed class AlarmService(MetadataStore metadata, TimeProvider clock, IEnumerable<IAlarmChannel> channels, VaultOptions options,
     ILogger<AlarmService> logger)
@@ -204,8 +217,16 @@ public sealed class AlarmService(MetadataStore metadata, TimeProvider clock, IEn
     private static readonly TimeSpan ThrottleWindow = TimeSpan.FromHours(1);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastByKind = new();
     private readonly IAlarmChannel[] _channels = channels.ToArray();
+    private readonly Lazy<HttpClient> _portalHttp = new(() => AlarmHttp.Create(options.Alarms.AllowPrivateWebhooks));
 
-    public bool HasChannel => _channels.Length > 0;
+    public bool HasChannel => _channels.Length > 0 || metadata.ListAlarmChannels().Count > 0;
+
+    /// <summary>The channels set on the console (vault.json).</summary>
+    public IReadOnlyList<IAlarmChannel> ConsoleChannels => _channels;
+
+    /// <summary>The console's channels and the portal's webhooks, as they are now.</summary>
+    public IReadOnlyList<IAlarmChannel> AllChannels() =>
+        [.. _channels, .. metadata.ListAlarmChannels().Select(c => new PortalWebhookAlarmChannel(_portalHttp.Value, c, clock))];
 
     /// <summary>Logs an event and, when <paramref name="alarm"/>, queues it for the alarm channels.</summary>
     public void Raise(string severity, string kind, string message, bool alarm = true)
@@ -232,27 +253,39 @@ public sealed class AlarmService(MetadataStore metadata, TimeProvider clock, IEn
         Raise(severity, kind, message, alarm);
     }
 
-    /// <summary>Sends queued alarms; returns how many went out. Failures are logged and retried at the next call.</summary>
+    /// <summary>Sends queued alarms; returns how many went out. Failures are logged, kept per channel and retried at the next call.</summary>
     public async Task<int> SendPendingAsync(CancellationToken cancellationToken)
     {
-        if (_channels.Length == 0) return 0;
+        var all = AllChannels();
+        if (all.Count == 0) return 0;
         var pending = metadata.Events(100, unsentAlarmsOnly: true);
         if (pending.Count == 0) return 0;
         var delivered = false;
-        foreach (var channel in _channels)
+        foreach (var channel in all)
         {
             try
             {
                 await channel.SendAsync(options.ServerName, pending, cancellationToken).ConfigureAwait(false);
+                metadata.RecordAlarmDelivery(channel.Key, clock.GetUtcNow(), null);
                 delivered = true;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
+                metadata.RecordAlarmDelivery(channel.Key, clock.GetUtcNow(), Reason(ex));
                 logger.LogError(ex, "Alarm channel {Channel} failed; {Count} alarms wait for the next attempt", channel.Name, pending.Count);
             }
         }
         if (!delivered) return 0;
         metadata.MarkEventsSent(pending.Select(p => p.Id), clock.GetUtcNow());
         return pending.Count;
+    }
+
+    /// <summary>The first line of an error, with what lies beneath a connection failure.</summary>
+    public static string Reason(Exception error)
+    {
+        ArgumentNullException.ThrowIfNull(error);
+        if (error is OperationCanceledException) return "no answer in time";
+        var message = error.Message.Split('\n')[0].Trim();
+        return error.InnerException is { } inner && error is HttpRequestException ? $"{message} {inner.Message.Split('\n')[0].Trim()}" : message;
     }
 }

@@ -23,6 +23,57 @@ public sealed class VaultApi(HttpClient http)
         return await response.Content.ReadFromJsonAsync<List<EventDto>>(cancellationToken).ConfigureAwait(false) ?? [];
     }
 
+    /// <summary>The vault's alarm channels, from its console and from the portal, with their last delivery (reader role).</summary>
+    public async Task<AlarmChannelsDto> AlarmChannelsAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await http.GetAsync("v1/alarm-channels", cancellationToken).ConfigureAwait(false);
+        Ensure(response, "alarm channels");
+        return await response.Content.ReadFromJsonAsync<AlarmChannelsDto>(cancellationToken).ConfigureAwait(false) ?? new AlarmChannelsDto([], 0);
+    }
+
+    /// <summary>Adds an alarm webhook (admin role); the answer holds its signing secret, which the vault never shows again.</summary>
+    public async Task<AddedAlarmChannelDto> AddAlarmChannelAsync(AddAlarmChannelRequest request, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.PostAsJsonAsync("v1/alarm-channels", request, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            var refusal = await response.Content.ReadFromJsonAsync<AlarmChannelRefusalDto>(cancellationToken).ConfigureAwait(false);
+            throw new VaultAlarmChannelRefusedException(refusal?.Message ?? "The vault refused the alarm channel.");
+        }
+        Ensure(response, "add alarm channel");
+        return await response.Content.ReadFromJsonAsync<AddedAlarmChannelDto>(cancellationToken).ConfigureAwait(false)
+               ?? throw new ObjectStoreException("The vault sent an empty answer.");
+    }
+
+    /// <summary>
+    /// Asks to remove an alarm webhook (admin role). Returns it with the date the removal takes effect, or null when it went at
+    /// once (it had never delivered an alarm) or did not exist.
+    /// </summary>
+    public async Task<AlarmChannelDto?> RemoveAlarmChannelAsync(string id, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.DeleteAsync($"v1/alarm-channels/{Uri.EscapeDataString(id)}", cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.NoContent) return null;
+        Ensure(response, "remove alarm channel");
+        return await response.Content.ReadFromJsonAsync<AlarmChannelDto>(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Withdraws the removal of an alarm webhook (admin role); null when no removal was pending.</summary>
+    public async Task<AlarmChannelDto?> KeepAlarmChannelAsync(string id, CancellationToken cancellationToken = default)
+    {
+        using var response = await http.PostAsync($"v1/alarm-channels/{Uri.EscapeDataString(id)}/keep", null, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        Ensure(response, "keep alarm channel");
+        return await response.Content.ReadFromJsonAsync<AlarmChannelDto>(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Sends a test alarm over every channel of the vault (admin role) and says per channel whether it arrived.</summary>
+    public async Task<IReadOnlyList<AlarmTestResultDto>> TestAlarmChannelsAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await http.PostAsync("v1/alarm-channels/test", null, cancellationToken).ConfigureAwait(false);
+        Ensure(response, "test alarm");
+        return await response.Content.ReadFromJsonAsync<List<AlarmTestResultDto>>(cancellationToken).ConfigureAwait(false) ?? [];
+    }
+
     /// <summary>Every release the vault knows, pending and closed (reader role).</summary>
     public async Task<IReadOnlyList<ReleaseDto>> ReleasesAsync(CancellationToken cancellationToken = default)
     {
@@ -310,6 +361,9 @@ public sealed class VaultApi(HttpClient http)
 
 /// <summary>The tenant left the vault (released and shredded there); the vault does not take it on again.</summary>
 public sealed class VaultTenantLeftException(string message) : ObjectStoreException(message);
+
+/// <summary>The vault refused an alarm channel (an address it may not send to, or too many channels).</summary>
+public sealed class VaultAlarmChannelRefusedException(string message) : ObjectStoreException(message);
 
 /// <summary>A legal hold on the vault covers the release that was asked for.</summary>
 public sealed class VaultLegalHoldException(string message) : ObjectStoreException(message);

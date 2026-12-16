@@ -44,14 +44,7 @@ public sealed class WebhookSender : IWebhookSender, IDisposable
         _client.DefaultRequestHeaders.UserAgent.ParseAdd("Vaulty-Webhooks/1");
     }
 
-    public static string? Validate(string url, bool allowPrivate = false)
-    {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return "Enter a full URL, for example https://hooks.example.com/vaulty.";
-        if (uri.Scheme != Uri.UriSchemeHttps && !(allowPrivate && uri.Scheme == Uri.UriSchemeHttp)) return "Webhooks are sent over https only.";
-        if (!string.IsNullOrEmpty(uri.UserInfo)) return "Put credentials in the receiver, not in the URL; Vaulty signs every delivery.";
-        if (!allowPrivate && IPAddress.TryParse(uri.Host, out var ip) && IsInternal(ip)) return "Webhooks cannot be sent to a private or local address.";
-        return null;
-    }
+    public static string? Validate(string url, bool allowPrivate = false) => NetworkAddresses.ValidateWebhookUrl(url, allowPrivate);
 
     public async Task<WebhookResult> SendAsync(Uri url, string eventKind, Guid deliveryId, byte[] body, byte[] secret, TimeSpan timeout,
         CancellationToken cancellationToken = default)
@@ -107,28 +100,7 @@ public sealed class WebhookSender : IWebhookSender, IDisposable
         }
     }
 
-    public static bool IsInternal(IPAddress address)
-    {
-        ArgumentNullException.ThrowIfNull(address);
-        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-        if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)) return true;
-        if (address.AddressFamily == AddressFamily.InterNetworkV6)
-        {
-            return address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || address.IsIPv6Multicast || address.IsIPv6UniqueLocal;
-        }
-        var b = address.GetAddressBytes();
-        return b[0] switch
-        {
-            0 or 10 or 127 => true,
-            100 => b[1] >= 64 && b[1] <= 127,           // carrier-grade NAT
-            169 => b[1] == 254,                          // link-local, cloud metadata
-            172 => b[1] >= 16 && b[1] <= 31,
-            192 => (b[1] == 168) || (b[1] == 0 && b[2] == 0),
-            198 => b[1] == 18 || b[1] == 19,             // benchmarking
-            >= 224 => true,                              // multicast and reserved
-            _ => false,
-        };
-    }
+    public static bool IsInternal(IPAddress address) => NetworkAddresses.IsInternal(address);
 
     public void Dispose() => _client.Dispose();
 }

@@ -15,6 +15,7 @@ using Vaulty.Vault;
 //   vaulty-vault identity                                                 this vault's fingerprint for other vaults
 //   vaulty-vault peers [list | confirm <fingerprint> | remove <fingerprint>]   other vaults trusted for moving tenants
 //   vaulty-vault moves                                                    moves of tenants between vaults
+//   vaulty-vault alarm-channels                                           every alarm channel and its last delivery
 //   vaulty-vault test-alarm                                               send a test message over every alarm channel
 //   vaulty-vault version
 // Client commands are run on the vault's console; pairing from the Vaulty portal replaces them later.
@@ -116,21 +117,45 @@ switch (command)
         }
         return 0;
     }
+    case "alarm-channels":
+    {
+        // The channels set in this file, then the webhooks added from the portal, each with its last delivery.
+        var metadata = new MetadataStore(options.MetadataPath);
+        using var http = new HttpClient();
+        var any = false;
+        foreach (var channel in AlarmChannels.From(options.Alarms, http))
+        {
+            any = true;
+            Console.WriteLine($"console  {channel.Name,-32} {Delivery(metadata.AlarmChannelStatusOf(channel.Key))}");
+        }
+        foreach (var channel in metadata.ListAlarmChannels())
+        {
+            any = true;
+            var removal = channel.RemovalEffectiveAt is { } at ? $"  REMOVED ON {at:u} (asked by {channel.RemovalRequestedBy})" : "";
+            Console.WriteLine($"portal   {"webhook " + channel.Name,-32} {Delivery(metadata.AlarmChannelStatusOf(channel.ChannelKey))}{removal}");
+        }
+        if (!any) Console.WriteLine("No alarm channel: this vault cannot warn anyone. Add one in Vaulty under Settings > Storage.");
+        return any ? 0 : 1;
+    }
     case "test-alarm":
     {
         using var http = new HttpClient();
-        var channels = AlarmChannels.From(options.Alarms, http);
+        using var portalHttp = AlarmHttp.Create(options.Alarms.AllowPrivateWebhooks);
+        var metadata = new MetadataStore(options.MetadataPath);
+        var channels = AlarmChannels.From(options.Alarms, http)
+            .Concat(metadata.ListAlarmChannels().Select(c => (IAlarmChannel)new PortalWebhookAlarmChannel(portalHttp, c, TimeProvider.System))).ToList();
         if (channels.Count == 0)
         {
-            Console.WriteLine("No alarm channel is configured: this vault cannot warn anyone.");
+            Console.WriteLine("No alarm channel is configured: this vault cannot warn anyone. Add one in Vaulty under Settings > Storage.");
             return 1;
         }
         var now = DateTimeOffset.UtcNow;
         var results = await AlarmChannels.TestAsync(options.ServerName, channels, now, TimeSpan.FromSeconds(30), CancellationToken.None);
-        var metadata = new MetadataStore(options.MetadataPath);
-        foreach (var (channel, error) in results)
+        for (var i = 0; i < channels.Count; i++)
         {
+            var (channel, error) = results[i];
             Console.WriteLine(error is null ? $"  {channel}: test alarm sent" : $"  {channel}: FAILED, {error}");
+            metadata.RecordAlarmDelivery(channels[i].Key, now, error);
             metadata.AddEvent(now, error is null ? AlarmService.Info : AlarmService.Warning, "test-alarm",
                 error is null ? $"A test alarm was sent over {channel}." : $"A test alarm could not be sent over {channel}: {error}", alarm: false);
         }
@@ -140,9 +165,14 @@ switch (command)
         Console.WriteLine($"Vaulty Vault {ProductInfo.Version}");
         return 0;
     default:
-        Console.Error.WriteLine($"Unknown command '{command}'. Use serve, pair, clients, release-wait, clock, releases, events, identity, peers, moves, test-alarm or version.");
+        Console.Error.WriteLine($"Unknown command '{command}'. Use serve, pair, clients, release-wait, clock, releases, events, identity, peers, moves, alarm-channels, test-alarm or version.");
         return 2;
 }
+
+static string Delivery(AlarmChannelStatus? status) =>
+    status is null ? "nothing sent yet"
+    : status.LastErrorAt is { } failed && (status.LastSentAt is not { } sent || failed > sent) ? $"FAILING since {failed:u}: {status.LastError}"
+    : $"last delivered {status.LastSentAt:u}";
 
 static int Peers(string[] args, MetadataStore metadata)
 {

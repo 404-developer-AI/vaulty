@@ -158,7 +158,6 @@ public sealed class VaultCliTests
     [InlineData("system", "is the system disk")]
     [InlineData("data", "holds data (ext4)")]
     [InlineData("partition", "is a part, not a whole disk")]
-    [InlineData("alarms", "a vault needs its own alarm channel")]
     [InlineData("webhook", "alarms.webhook must be an https:// address")]
     [InlineData("everyone", "not every address")]
     [InlineData("files", "is not a disk")]
@@ -173,7 +172,6 @@ public sealed class VaultCliTests
             case "count": answers = Answers with { Vault = vault with { Disks = PoolDisks[..11] } }; break;
             case "system": answers = Answers with { Vault = vault with { Disks = ["/dev/sda", .. PoolDisks[1..]] } }; host.BlockDevices["/dev/sda"] = ("disk", 64L << 30); break;
             case "partition": host.BlockDevices["/dev/sdc"] = ("part", 10_000_000_000_000); break;
-            case "alarms": answers = Answers with { Alarms = null }; break;
             case "webhook": answers = Answers with { Alarms = Answers.Alarms! with { Webhook = "http://alarms.example.com/hook" } }; break;
             case "everyone": answers = Answers with { Vault = vault with { AllowFrom = ["0.0.0.0/0"] } }; break;
             case "files": answers = Answers with { Vault = vault with { Disks = [.. Enumerable.Range(1, 12).Select(i => $"/var/tmp/disk{i}.img")] } }; break;
@@ -297,6 +295,24 @@ public sealed class VaultCliTests
         tcp   LISTEN 0      512        127.0.0.1:8476       0.0.0.0:*
         tcp   LISTEN 0      4096   127.0.0.53%lo:53         0.0.0.0:*
         """;
+
+    [Fact]
+    public void Doctor_reports_a_vault_without_alarm_channel_and_each_channel_that_fails()
+    {
+        var lines = new List<string>();
+        Assert.Equal(["the vault has no alarm channel: add one in Vaulty under Settings > Storage"],
+            VaultDoctor.AlarmChannelFindings(1, "No alarm channel: this vault cannot warn anyone.", development: false, lines));
+        Assert.Empty(VaultDoctor.AlarmChannelFindings(1, "No alarm channel", development: true, lines));
+        Assert.Contains("alarms: no alarm channel (development)", lines);
+
+        const string Output = """
+            console  mail                             last delivered 2026-12-15 09:00:00Z
+            portal   webhook Teams                    FAILING since 2026-12-16 08:00:00Z: The receiver answered 404 Not Found.
+            portal   webhook Slack                    nothing sent yet
+            """;
+        Assert.Equal(["alarm channel webhook Teams fails: since 2026-12-16 08:00:00Z: The receiver answered 404 Not Found."],
+            VaultDoctor.AlarmChannelFindings(0, Output, development: false, []));
+    }
 
     [Fact]
     public void Doctor_reads_firewall_listeners_pool_and_alarm_log()

@@ -117,7 +117,7 @@ public sealed class TenantGateTests
         {
             connection.Open();
             using var command = connection.CreateCommand();
-            command.CommandText = "DROP TABLE tenants; DROP TABLE peers; DROP TABLE moves; PRAGMA user_version = 2;";
+            command.CommandText = "DROP TABLE tenants; DROP TABLE peers; DROP TABLE moves; DROP TABLE alarm_channels; DROP TABLE alarm_channel_status; PRAGMA user_version = 2;";
             command.ExecuteNonQuery();
         }
 

@@ -287,3 +287,10 @@ public sealed class DiscoveryScheduleMigration : SqlMigration
 {
     protected override string ScriptName => "0027_discovery_schedule";
 }
+
+[DbContext(typeof(VaultyDbContext))]
+[Migration("20261111000028_WebhookRouting")]
+public sealed class WebhookRoutingMigration : SqlMigration
+{
+    protected override string ScriptName => "0028_webhook_routing";
+}

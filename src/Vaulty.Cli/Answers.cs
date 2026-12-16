@@ -90,14 +90,9 @@ public sealed partial record InstallAnswers
             return problems;
         }
         problems.AddRange(v.Validate(development));
-        if (Alarms is not { } a || !a.Any)
-        {
-            if (!development) problems.Add("a vault needs its own alarm channel: alarms.mail_to with alarms.smtp_host or alarms.microsoft365, or alarms.webhook.");
-        }
-        else
-        {
-            problems.AddRange(a.Validate(development));
-        }
+        // An alarm channel in the answers is optional: after pairing it is added in Vaulty (Settings > Storage), where the
+        // vault itself keeps it and sends to it, independent of Vaulty.
+        if (Alarms is { Any: true } a) problems.AddRange(a.Validate(development));
         return problems;
     }
 

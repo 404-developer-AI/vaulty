@@ -12,7 +12,11 @@ using Vaulty.Infrastructure.Retention;
 
 namespace Vaulty.Infrastructure.Notifications;
 
-public sealed record WebhookRow(Guid Id, string Name, string Url, IReadOnlyList<string> Events, bool Enabled, DateTimeOffset CreatedAt);
+/// <param name="Format">json (signed), slack or teams.</param>
+/// <param name="MinSeverity">The least severity the webhook receives: info, warning or critical.</param>
+/// <param name="CustomerIds">The customers it is about; null for every customer, and then also the events about the platform and the vaults.</param>
+public sealed record WebhookRow(Guid Id, string Name, string Url, IReadOnlyList<string> Events, bool Enabled, DateTimeOffset CreatedAt,
+    string Format = WebhookFormats.Json, string MinSeverity = NotificationSeverity.Info, IReadOnlyList<Guid>? CustomerIds = null);
 
 public sealed record DeliveryRow(Guid Id, string Kind, string State, int Attempts, int? LastStatus, string? LastError, DateTimeOffset CreatedAt,
     DateTimeOffset? DeliveredAt);
@@ -26,31 +30,79 @@ public sealed class WebhookService(NpgsqlDataSource dataSource, ISecretStore sec
     {
         Require(access);
         await using var session = await OrganizationSession.BeginAsync(dataSource, access, cancellationToken).ConfigureAwait(false);
-        var rows = await session.Connection.QueryAsync<(Guid Id, string Name, string Url, string[] Events, bool Enabled, DateTime CreatedAt)>(new CommandDefinition(
-            "SELECT id, name, url, events, enabled, created_at FROM vaulty.webhooks ORDER BY created_at", transaction: session.Transaction,
-            cancellationToken: cancellationToken)).ConfigureAwait(false);
-        return rows.Select(r => new WebhookRow(r.Id, r.Name, r.Url, r.Events, r.Enabled, new DateTimeOffset(DateTime.SpecifyKind(r.CreatedAt, DateTimeKind.Utc)))).ToList();
+        var rows = await session.Connection.QueryAsync<(Guid Id, string Name, string Url, string[] Events, bool Enabled, DateTime CreatedAt, string Format,
+            string MinSeverity, Guid[]? CustomerIds)>(new CommandDefinition(
+            "SELECT id, name, url, events, enabled, created_at, format, min_severity, customer_ids FROM vaulty.webhooks ORDER BY created_at",
+            transaction: session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        return rows.Select(r => new WebhookRow(r.Id, r.Name, r.Url, r.Events, r.Enabled, new DateTimeOffset(DateTime.SpecifyKind(r.CreatedAt, DateTimeKind.Utc)),
+            r.Format, r.MinSeverity, r.CustomerIds)).ToList();
     }
 
-    /// <summary>Creates a webhook and returns its signing secret (base64), which is not shown again.</summary>
+    /// <summary>
+    /// Creates a webhook and returns its signing secret (base64), which is not shown again. With <paramref name="customerIds"/>
+    /// it receives only events about those customers; without, events about every customer and about the platform.
+    /// </summary>
     public async Task<(Guid Id, string Secret)> CreateAsync(UserAccess access, string name, string url, IReadOnlyCollection<string> events,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, string format = WebhookFormats.Json, string minSeverity = NotificationSeverity.Info,
+        IReadOnlyCollection<Guid>? customerIds = null)
     {
         Require(access);
+        await using var session = await OrganizationSession.BeginAsync(dataSource, access, cancellationToken).ConfigureAwait(false);
+        var customers = await ValidateAsync(session, name, url, events, format, minSeverity, customerIds, cancellationToken).ConfigureAwait(false);
+        var id = Guid.CreateVersion7();
+        var secret = await RotateSecretAsync(id, access, cancellationToken).ConfigureAwait(false);
+        await session.Connection.ExecuteAsync(new CommandDefinition(
+            """
+            INSERT INTO vaulty.webhooks (id, organization_id, name, url, events, created_by, format, min_severity, customer_ids)
+            VALUES (@id, @organization, @name, @url, @events, @user, @format, @minSeverity, @customers)
+            """,
+            new
+            {
+                id, organization = access.OrganizationId, name = name.Trim(), url = url.Trim(), events = events.Distinct().ToArray(), user = access.UserId,
+                format, minSeverity, customers,
+            }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        await AuditLog.WriteAsync(session, $"user:{access.UserId}", "webhook.created", $"webhook:{id}", new { name, events, format, minSeverity, customers },
+            cancellationToken).ConfigureAwait(false);
+        await session.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return (id, secret);
+    }
+
+    /// <summary>Changes what a webhook receives and where it goes; its signing secret stays.</summary>
+    public async Task UpdateAsync(UserAccess access, Guid id, string name, string url, IReadOnlyCollection<string> events, string format, string minSeverity,
+        IReadOnlyCollection<Guid>? customerIds, CancellationToken cancellationToken = default)
+    {
+        Require(access);
+        await using var session = await OrganizationSession.BeginAsync(dataSource, access, cancellationToken).ConfigureAwait(false);
+        var customers = await ValidateAsync(session, name, url, events, format, minSeverity, customerIds, cancellationToken).ConfigureAwait(false);
+        var updated = await session.Connection.ExecuteAsync(new CommandDefinition(
+            """
+            UPDATE vaulty.webhooks SET name = @name, url = @url, events = @events, format = @format, min_severity = @minSeverity, customer_ids = @customers
+             WHERE id = @id
+            """, new { id, name = name.Trim(), url = url.Trim(), events = events.Distinct().ToArray(), format, minSeverity, customers },
+            session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        if (updated == 0) throw new AccessException("This webhook does not exist.");
+        await AuditLog.WriteAsync(session, $"user:{access.UserId}", "webhook.updated", $"webhook:{id}", new { name, events, format, minSeverity, customers },
+            cancellationToken).ConfigureAwait(false);
+        await session.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Checks a webhook's settings; returns its customers (null: every customer), each one of this organization.</summary>
+    private async Task<Guid[]?> ValidateAsync(OrganizationSession session, string name, string url, IReadOnlyCollection<string> events, string format,
+        string minSeverity, IReadOnlyCollection<Guid>? customerIds, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(events);
         if (string.IsNullOrWhiteSpace(name)) throw new InvalidOperationException("Give the webhook a name.");
         if (WebhookSender.Validate(url?.Trim() ?? "", options?.AllowPrivateTargets == true) is { } problem) throw new InvalidOperationException(problem);
         if (events.Count == 0 || events.Any(e => !NotificationKinds.Exists(e))) throw new InvalidOperationException("Choose at least one event.");
-        var id = Guid.CreateVersion7();
-        var secret = await RotateSecretAsync(id, access, cancellationToken).ConfigureAwait(false);
-        await using var session = await OrganizationSession.BeginAsync(dataSource, access, cancellationToken).ConfigureAwait(false);
-        await session.Connection.ExecuteAsync(new CommandDefinition(
-            "INSERT INTO vaulty.webhooks (id, organization_id, name, url, events, created_by) VALUES (@id, @organization, @name, @url, @events, @user)",
-            new { id, organization = access.OrganizationId, name = name.Trim(), url = url!.Trim(), events = events.Distinct().ToArray(), user = access.UserId },
-            session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
-        await AuditLog.WriteAsync(session, $"user:{access.UserId}", "webhook.created", $"webhook:{id}", new { name, events }, cancellationToken).ConfigureAwait(false);
-        await session.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return (id, secret);
+        if (!WebhookFormats.Exists(format)) throw new InvalidOperationException("Choose JSON, Slack or Teams.");
+        if (!NotificationSeverity.Exists(minSeverity)) throw new InvalidOperationException("Choose which severities the webhook receives.");
+        if (customerIds is null) return null;
+        if (customerIds.Count == 0) throw new InvalidOperationException("Choose at least one customer, or every customer.");
+        var customers = customerIds.Distinct().ToArray();
+        var known = await session.Connection.ExecuteScalarAsync<int>(new CommandDefinition("SELECT count(*) FROM vaulty.customers WHERE id = ANY(@customers)",
+            new { customers }, session.Transaction, cancellationToken: cancellationToken)).ConfigureAwait(false);
+        if (known != customers.Length) throw new InvalidOperationException("A chosen customer does not exist.");
+        return customers;
     }
 
     public async Task<string> RotateAsync(UserAccess access, Guid id, CancellationToken cancellationToken = default)

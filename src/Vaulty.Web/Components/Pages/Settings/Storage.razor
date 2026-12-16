@@ -9,6 +9,8 @@
 @inject DisplayTime Time
 @inject VaultPlacement Placement
 @inject VaultMoves Moves
+@inject VaultAlarmChannels AlarmChannels
+@inject CurrentAccess Current
 @inject ISecretStore Secrets
 @inject NavigationManager Navigation
 @inject TimeProvider Clock
@@ -170,9 +172,14 @@
                     </td></tr>
                     <tr><td>Releases waiting</td><td>@st.PendingReleases</td></tr>
                     <tr><td>Legal holds</td><td>@st.LegalHolds</td></tr>
-                    <tr><td>Own alarm channel</td><td>
-                        @if (st.AlarmChannel) { <span class="vy-status succeeded">Configured</span> }
-                        else { <span class="vy-status failed">None: the vault cannot warn anyone itself</span> }
+                    <tr><td>Own alarm channels</td><td>
+                        @if (!st.AlarmChannel) { <span class="vy-status failed">None: the vault cannot warn anyone itself</span> <span class="ml-2">Add one below.</span> }
+                        else if (_alarmChannels is { } ac && ac.Channels.Count(Failing) is > 0 and var failing)
+                        {
+                            <span class="vy-status failed">@failing of @ac.Channels.Count failing</span> <span class="ml-2">Alarms do not arrive; see below.</span>
+                        }
+                        else if (_alarmChannels is { } ok) { <span class="vy-status succeeded">@ok.Channels.Count @(ok.Channels.Count == 1 ? "channel" : "channels")</span> }
+                        else { <span class="vy-status succeeded">Configured</span> }
                     </td></tr>
                     <tr><td>Vault version</td><td>
                         @st.Version
@@ -201,13 +208,78 @@
                                 <td><span class="vy-status @(e.Severity == "critical" ? "failed" : e.Severity == "warning" ? "partial" : "neutral")">@e.Severity</span></td>
                                 <td>@e.Kind</td>
                                 <td>@e.Message</td>
-                                <td>@(e.Alarm ? e.SentAt is null ? "Not sent yet" : "Sent" : "Log only")</td>
+                                <td>@(e.Alarm ? e.SentAt is null ? (st.AlarmChannel ? "Not delivered yet" : "No channel") : "Sent" : "Log only")</td>
                             </tr>
                         }
                     </tbody>
                 </MudSimpleTable>
             }
             <MudButton Class="mt-2" Variant="Variant.Text" Disabled="_busy" OnClick="LoadOverviewAsync">Refresh</MudButton>
+            <h3 class="mt-4 mb-2">Alarm channels</h3>
+            <p class="vy-muted" style="max-width: 860px">
+                The vault sends its alarms itself, also when Vaulty is down or taken over. A channel you add here works at once and is announced over every channel.
+                Removing one takes @(_alarmChannels?.RemovalWaitDays ?? st.ReleaseWaitDays) days, as long as a release: it keeps receiving alarms until then, the
+                vault announces the removal every day, and you can withdraw it. A channel that never delivered an alarm goes at once.
+            </p>
+            @if (_alarmError is { } alarmError)
+            {
+                <Notice Tone="warning" Title="The alarm channels could not be read">@alarmError</Notice>
+            }
+            @if (_alarmChannels is { Channels.Count: > 0 } channels)
+            {
+                <MudSimpleTable Dense="true" Elevation="0">
+                    <thead><tr><th>Channel</th><th>Where</th><th>Set</th><th>Last delivered</th><th>Status</th><th></th></tr></thead>
+                    <tbody>
+                        @foreach (var c in channels.Channels)
+                        {
+                            <tr>
+                                <td>@c.Name @if (c.Format is { } f) { <span class="vy-muted">· @FormatLabel(f)</span> }</td>
+                                <td>@(c.Target ?? "In vault.json")</td>
+                                <td>@(c.Source == "console" ? "On the vault's console" : c.AddedAt is { } added ? $"In Vaulty, {Time.Absolute(added)}" : "In Vaulty")</td>
+                                <td>@(c.LastSentAt is { } sent ? Time.Absolute(sent) : "Never")</td>
+                                <td>
+                                    @if (Failing(c)) { <span class="vy-status failed">Failing</span> <div class="vy-muted">@c.LastError</div> }
+                                    else if (c.RemovalEffectiveAt is { } effective) { <span class="vy-status partial">Removed on @Time.Absolute(effective)</span> }
+                                    else { <span class="vy-status succeeded">Active</span> }
+                                </td>
+                                <td class="vy-nowrap">
+                                    @if (c.Source == "portal" && c.RemovalEffectiveAt is null)
+                                    {
+                                        <MudButton Size="MudBlazor.Size.Small" Variant="Variant.Text" Color="Color.Error" Disabled="_busy" OnClick="@(() => RemoveAlarmChannelAsync(selected, c))">Remove</MudButton>
+                                    }
+                                    else if (c.Source == "portal")
+                                    {
+                                        <MudButton Size="MudBlazor.Size.Small" Variant="Variant.Text" Disabled="_busy" OnClick="@(() => KeepAlarmChannelAsync(selected, c))">Keep it</MudButton>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </MudSimpleTable>
+                <MudButton Class="mt-2" Variant="Variant.Outlined" Disabled="_busy" OnClick="@(() => TestAlarmChannelsAsync(selected))">Send a test alarm</MudButton>
+                @foreach (var r in _alarmTest)
+                {
+                    <div class="mt-1"><span class="vy-status @(r.Delivered ? "succeeded" : "failed")">@(r.Delivered ? "Delivered" : "Failed")</span> <span class="ml-2">@r.Name@(r.Error is null ? "" : $": {r.Error}")</span></div>
+                }
+            }
+            <div class="vy-grid-2 mt-3" style="max-width: 860px">
+                <MudTextField @bind-Value="_alarmName" Label="Name" Variant="Variant.Outlined" MaxLength="80" HelperText="For example Storage alarms in Teams" />
+                <MudSelect T="string" @bind-Value="_alarmFormat" Label="Format" Variant="Variant.Outlined">
+                    @foreach (var (format, label) in Vaulty.Core.Notifications.WebhookFormats.All)
+                    {
+                        <MudSelectItem T="string" Value="@format">@label</MudSelectItem>
+                    }
+                </MudSelect>
+            </div>
+            <MudTextField Class="mt-2" Style="max-width: 860px" @bind-Value="_alarmUrl" Label="Webhook URL" Variant="Variant.Outlined"
+                          HelperText="https only. The vault's firewall lets it reach port 443; the address must be public, not on your own network." />
+            <MudButton Class="mt-2" Variant="Variant.Filled" Color="Color.Primary" Disabled="_busy" OnClick="@(() => AddAlarmChannelAsync(selected))">Add alarm channel</MudButton>
+            @if (_alarmSecret is not null)
+            {
+                <Notice Tone="info" Class="mt-3" Title="Signing secret, shown once">The vault signs its JSON alarms with this secret, in the same way as Vaulty's webhooks.
+                    Store it in the receiver now; neither the vault nor Vaulty shows it again.</Notice>
+                <pre class="vy-secret mt-2">@_alarmSecret</pre>
+            }
         }
         else
         {
@@ -595,6 +667,13 @@ else if (_settings is { } current)
     private bool _replaceConfirmed;
     private VaultOverview? _overview;
     private string? _overviewError;
+    private Vaulty.Vault.AlarmChannelsDto? _alarmChannels;
+    private string? _alarmError;
+    private IReadOnlyList<Vaulty.Vault.AlarmTestResultDto> _alarmTest = [];
+    private string? _alarmName;
+    private string? _alarmUrl;
+    private string _alarmFormat = Vaulty.Core.Notifications.WebhookFormats.Teams;
+    private string? _alarmSecret;
     private Guid _selectedVault;
     private Guid _organizationId;
     private IReadOnlyList<VaultCapacity> _capacities = [];
@@ -816,8 +895,87 @@ else if (_settings is { } current)
                                        or System.Security.Cryptography.CryptographicException)
         {
             _overviewError = $"Vaulty cannot read the vault's status: {ex.Message}";
+            return;
+        }
+        await LoadAlarmChannelsAsync(vault);
+    }
+
+    private async Task LoadAlarmChannelsAsync(VaultSettings vault)
+    {
+        try
+        {
+            _alarmChannels = await AlarmChannels.ListAsync(await Current.GetAsync(), vault);
+            _alarmError = null;
+        }
+        catch (ObjectStoreException ex) when (ex is not Vaulty.Vault.VaultAlarmChannelRefusedException)
+        {
+            // A vault that runs an older version does not know alarm channels from the portal yet.
+            _alarmChannels = null;
+            _alarmError = $"{ex.Message} Update the vault to {Vaulty.Core.ProductInfo.Version} to manage its alarm channels here.";
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or TaskCanceledException or System.Security.Cryptography.CryptographicException)
+        {
+            _alarmChannels = null;
+            _alarmError = ex.Message;
         }
     }
+
+    private static bool Failing(Vaulty.Vault.AlarmChannelDto channel) =>
+        channel.LastErrorAt is { } failed && (channel.LastSentAt is not { } sent || failed > sent);
+
+    private static string FormatLabel(string format) => format switch
+    {
+        Vaulty.Core.Notifications.WebhookFormats.Slack => "Slack",
+        Vaulty.Core.Notifications.WebhookFormats.Teams => "Teams",
+        _ => "JSON, signed",
+    };
+
+    private async Task AlarmChangeAsync(VaultSettings vault, Func<Task> change, bool confirm = true)
+    {
+        // Adding and removing change who hears the vault: only with a fresh confirmation. A test changes nothing.
+        if (confirm && !await ConfirmedAsync()) return;
+        _busy = true;
+        try
+        {
+            await change();
+        }
+        catch (Exception ex) when (ex is ObjectStoreException or HttpRequestException or InvalidOperationException or TaskCanceledException)
+        {
+            Snackbar.Add(ex.Message, Severity.Warning);
+        }
+        finally
+        {
+            _busy = false;
+        }
+        await LoadAlarmChannelsAsync(vault);
+    }
+
+    private Task AddAlarmChannelAsync(VaultSettings vault) => AlarmChangeAsync(vault, async () =>
+    {
+        var added = await AlarmChannels.AddAsync(await Current.GetAsync(), vault, _alarmName ?? "", _alarmUrl ?? "", _alarmFormat);
+        _alarmSecret = _alarmFormat == Vaulty.Core.Notifications.WebhookFormats.Json ? added.Secret : null;
+        (_alarmName, _alarmUrl) = (null, null);
+        Snackbar.Add("Alarm channel added. The vault announced it over every channel; send a test alarm to check that it arrives.", Severity.Success);
+    });
+
+    private Task RemoveAlarmChannelAsync(VaultSettings vault, Vaulty.Vault.AlarmChannelDto channel) => AlarmChangeAsync(vault, async () =>
+    {
+        var pending = await AlarmChannels.RemoveAsync(await Current.GetAsync(), vault, channel.Id);
+        Snackbar.Add(pending?.RemovalEffectiveAt is { } at
+            ? $"The removal takes effect on {Time.Absolute(at)}. Until then the channel keeps receiving alarms, and the vault announces the removal."
+            : "Removed: it had never delivered an alarm.", Severity.Info);
+    });
+
+    private Task KeepAlarmChannelAsync(VaultSettings vault, Vaulty.Vault.AlarmChannelDto channel) => AlarmChangeAsync(vault, async () =>
+    {
+        await AlarmChannels.KeepAsync(await Current.GetAsync(), vault, channel.Id);
+        Snackbar.Add("The removal was withdrawn; the channel stays.", Severity.Success);
+    });
+
+    private Task TestAlarmChannelsAsync(VaultSettings vault) => AlarmChangeAsync(vault, async () =>
+    {
+        _alarmTest = await AlarmChannels.TestAsync(await Current.GetAsync(), vault);
+    }, confirm: false);
 
     private async Task PairAsync()
     {

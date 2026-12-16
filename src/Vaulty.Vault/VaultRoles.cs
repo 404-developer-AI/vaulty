@@ -60,6 +60,12 @@ public enum VaultOperation
 
     /// <summary>A peer fetches what a move to it covers, holds the source's writes for it and delivers its receipt.</summary>
     MovePeer,
+
+    /// <summary>
+    /// Add an alarm webhook, ask for the removal of one (it waits as long as a release), withdraw that, and send a test
+    /// alarm. Channels set on the console are out of reach.
+    /// </summary>
+    AlarmChannels,
 }
 
 /// <summary>The fixed permission table of a vault. It is code, not configuration: nobody can widen it at run time.</summary>
@@ -77,7 +83,7 @@ public static class VaultPermissions
         [VaultRole.Admin] =
         [
             VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold, VaultOperation.AdmitTenant,
-            VaultOperation.ProposePeer, VaultOperation.Move,
+            VaultOperation.ProposePeer, VaultOperation.Move, VaultOperation.AlarmChannels,
         ],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
         [VaultRole.Peer] = [VaultOperation.MovePeer],

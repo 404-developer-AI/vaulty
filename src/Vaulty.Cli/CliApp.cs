@@ -497,10 +497,10 @@ public static class CliApp
             // The line holds a private key: read without echo, never from the command line (shell history).
             return await VaultAlarmMail.RunAsync(args, shell, () => AnsiConsole.Prompt(new TextPrompt<string>("Line:").Secret(null)), output, ct).ConfigureAwait(false);
         }
-        if (command is not ("pair" or "events" or "releases" or "clock" or "release-wait" or "clients" or "identity" or "peers" or "moves" or "test-alarm" or "version"))
+        if (command is not ("pair" or "events" or "releases" or "clock" or "release-wait" or "clients" or "identity" or "peers" or "moves" or "alarm-channels" or "test-alarm" or "version"))
         {
             throw new InstallException(
-                "Use: vaulty vault pair | events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ... | identity | peers [confirm|remove <fingerprint>] | moves | test-alarm | alarm-mail --to <address> | snapshot");
+                "Use: vaulty vault pair | events [<count>] | releases | clock [confirm] | release-wait [<days>] | clients ... | identity | peers [confirm|remove <fingerprint>] | moves | alarm-channels | test-alarm | alarm-mail --to <address> | snapshot");
         }
         if (!shell.FileExists(VaultPaths.Config)) throw new InstallException("This host is not a vault.");
         await output.WriteLineAsync(await VaultSteps.AsServiceAsync(shell, args, ct).ConfigureAwait(false)).ConfigureAwait(false);

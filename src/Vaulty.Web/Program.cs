@@ -56,6 +56,10 @@ builder.Services.AddHostedService<CertificateRotationService>();
 // Every role on every vault is tested once a day; a failure raises a critical alert.
 builder.Services.AddScoped<Vaulty.Infrastructure.Storage.VaultDailyTest>();
 builder.Services.AddHostedService<Vaulty.Infrastructure.Storage.VaultDailyTestService>();
+// The vaults' own alarm channels, managed here; and every vault alarm passed on to the webhooks as well.
+builder.Services.AddScoped<Vaulty.Infrastructure.Storage.VaultAlarmChannels>();
+builder.Services.AddScoped<Vaulty.Infrastructure.Storage.VaultAlarmRelay>();
+builder.Services.AddHostedService<Vaulty.Infrastructure.Storage.VaultAlarmRelayService>();
 builder.Services.AddSingleton<Vaulty.Infrastructure.Browse.ApiBackupStorage>();
 builder.Services.AddSingleton(sp => new Vaulty.Infrastructure.Backup.TenantKeyProvider(sp.GetRequiredService<Npgsql.NpgsqlDataSource>(),
     sp.GetRequiredService<Vaulty.Infrastructure.Secrets.IMasterKeySource>(), sp.GetRequiredService<Vaulty.Infrastructure.Browse.ApiBackupStorage>(),

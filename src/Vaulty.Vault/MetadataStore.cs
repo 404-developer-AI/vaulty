@@ -174,10 +174,39 @@ public sealed partial class MetadataStore
                 PRAGMA user_version = 4;
                 COMMIT;
                 """);
+            version = 4;
+        }
+        if (version == 4)
+        {
+            // Version 5: alarm webhooks added from the Vaulty portal (a removal waits like a release), and per alarm channel
+            // the last delivery and the last error, so a channel that fails is visible in the portal and not only in the log.
+            Execute(connection, """
+                BEGIN;
+                CREATE TABLE alarm_channels (
+                    id                   TEXT PRIMARY KEY NOT NULL,
+                    name                 TEXT NOT NULL,
+                    url                  TEXT NOT NULL,
+                    format               TEXT NOT NULL,
+                    secret               BLOB NOT NULL,
+                    added_ms             INTEGER NOT NULL,
+                    added_by             TEXT NOT NULL,
+                    removal_requested_ms INTEGER NULL,
+                    removal_effective_ms INTEGER NULL,
+                    removal_requested_by TEXT NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE alarm_channel_status (
+                    channel       TEXT PRIMARY KEY NOT NULL,
+                    last_sent_ms  INTEGER NULL,
+                    last_error    TEXT NULL,
+                    last_error_ms INTEGER NULL
+                ) WITHOUT ROWID;
+                PRAGMA user_version = 5;
+                COMMIT;
+                """);
         }
     }
 
-    public const int SchemaVersion = 4;
+    public const int SchemaVersion = 5;
 
     private static long Scalar(SqliteConnection connection, string sql)
     {

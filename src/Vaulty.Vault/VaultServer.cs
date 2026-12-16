@@ -73,6 +73,7 @@ public static class VaultServer
             }
         }
         builder.Services.AddSingleton<AlarmService>();
+        builder.Services.AddSingleton<AlarmChannelService>();
         builder.Services.AddSingleton<ReleaseService>();
         builder.Services.AddSingleton<VaultMonitor>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<VaultMonitor>());
@@ -330,6 +331,42 @@ public static class VaultServer
         }).AddEndpointFilter(new RequireOperation(VaultOperation.Shred));
 
         MapMoves(v1, serverCertificate);
+        MapAlarmChannels(v1);
+    }
+
+    /// <summary>The vault's alarm channels: everyone with the status right sees them; only administration changes them.</summary>
+    private static void MapAlarmChannels(RouteGroupBuilder v1)
+    {
+        v1.MapGet("/alarm-channels", (AlarmChannelService channels, MetadataStore metadata) =>
+            Results.Ok(new AlarmChannelsDto(channels.List(), (int)ReleaseService.Wait(metadata).TotalDays)))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.Status));
+
+        v1.MapPost("/alarm-channels", (AddAlarmChannelRequest request, HttpContext http, AlarmChannelService channels) =>
+        {
+            var (refusal, problem, added) = channels.Add(request.Name, request.Url, request.Format, ClientName(http));
+            if (added is null)
+            {
+                return Results.Conflict(new AlarmChannelRefusalDto(refusal == AlarmChannelRefusal.TooMany ? "too-many" : "invalid", problem ?? "Invalid alarm channel."));
+            }
+            var dto = channels.List().Single(c => c.Id == added.Id);
+            return Results.Created((string?)null, new AddedAlarmChannelDto(dto, Convert.ToBase64String(added.Secret)));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.AlarmChannels));
+
+        // Asking to remove: the channel keeps receiving alarms for the waiting period (204 when it went at once).
+        v1.MapDelete("/alarm-channels/{id}", (string id, HttpContext http, AlarmChannelService channels) =>
+        {
+            var (refusal, channel) = channels.RequestRemoval(id, ClientName(http));
+            if (refusal == AlarmChannelRefusal.NotFound) return Results.NotFound();
+            return channel is null ? Results.NoContent() : Results.Ok(channels.List().Single(c => c.Id == channel.Id));
+        }).AddEndpointFilter(new RequireOperation(VaultOperation.AlarmChannels));
+
+        v1.MapPost("/alarm-channels/{id}/keep", (string id, HttpContext http, AlarmChannelService channels) =>
+            channels.Keep(id, ClientName(http)) is { } kept ? Results.Ok(channels.List().Single(c => c.Id == kept.Id)) : Results.NotFound())
+            .AddEndpointFilter(new RequireOperation(VaultOperation.AlarmChannels));
+
+        v1.MapPost("/alarm-channels/test", async (HttpContext http, AlarmChannelService channels, CancellationToken ct) =>
+            Results.Ok(await channels.TestAsync(ClientName(http), ct).ConfigureAwait(false)))
+            .AddEndpointFilter(new RequireOperation(VaultOperation.AlarmChannels));
     }
 
     /// <summary>Peers and moves between vaults (see <see cref="MoveService"/>).</summary>

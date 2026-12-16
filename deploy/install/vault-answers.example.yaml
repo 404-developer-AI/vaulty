@@ -25,7 +25,9 @@ vault:
   # Independent time servers (at least three).
   time_servers: time.cloudflare.com ntp.ubuntu.com 0.pool.ntp.org 1.pool.ntp.org
 
-# The vault's own alarm channel, independent of Vaulty: mail, a webhook, or both.
+# The vault's own alarm channel, independent of Vaulty: mail, a webhook, or both. Optional: a webhook (JSON, Slack or
+# Teams) can also be added in the portal after pairing, under Settings > Storage. Channels set here stay out of the
+# portal's reach.
 # Mail through Microsoft 365 instead of SMTP: set microsoft365: yes with mail_to and no smtp_* keys, and connect it after
 # the installation with vault-alarm-mail.ps1 and 'vaulty vault alarm-mail' (see README.md).
 alarms:

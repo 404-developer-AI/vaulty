@@ -172,7 +172,8 @@ public static class VaultSteps
         if (disks.Count > 0) throw new InstallException(string.Join(" ", disks));
         if (c.Answers.Alarms is null)
         {
-            await c.Log.WriteLineAsync("  WARNING: no alarm channel; this vault cannot warn anyone (development only).").ConfigureAwait(false);
+            await c.Log.WriteLineAsync("  No alarm channel in the answers: after pairing, add one in Vaulty under Settings > Storage. Until then this vault cannot warn anyone.")
+                .ConfigureAwait(false);
         }
     }
 
@@ -674,11 +675,6 @@ public static partial class VaultDoctor
             if (Text("Pool").Length == 0) findings.Add("the storage service does not watch the pool");
             if (Text("SnapshotLedger").Length == 0) findings.Add("the storage service does not check the ZFS snapshots");
             var alarms = config?["Alarms"] as JsonObject;
-            if (alarms is null || alarms.Count == 0)
-            {
-                if (answers.Environment == "development") lines.Add("alarms: no alarm channel (development)");
-                else findings.Add("the vault has no alarm channel of its own");
-            }
             // Mail through Microsoft 365 stops on the day its certificate expires.
             if (AlarmMailConnection.Expiry(alarms) is { } expiry)
             {
@@ -765,6 +761,10 @@ public static partial class VaultDoctor
         var leap = (await Out("chronyc", "-n", "tracking").ConfigureAwait(false)).Split('\n').FirstOrDefault(l => l.StartsWith("Leap status", StringComparison.Ordinal));
         lines.Add($"time: {(leap is null ? "chrony does not answer" : leap.Split(':', 2)[1].Trim() == "Normal" ? "synchronised" : "not synchronised yet")}");
 
+        // Every alarm channel, from vault.json and from the portal: none at all, or one that fails, is a finding.
+        var channels = await shell.RunAsync("runuser", ["-u", VaultPaths.User, "--", VaultPaths.Program, "alarm-channels"], cancellationToken: ct).ConfigureAwait(false);
+        findings.AddRange(AlarmChannelFindings(channels.ExitCode, channels.Output, answers.Environment == "development", lines));
+
         // Alarms that could not be sent: the channel is broken, and nobody hears about it except here.
         if (health.Count == 0)
         {
@@ -823,6 +823,32 @@ public static partial class VaultDoctor
             if (protocol == "udp" && listening is 68 or 546) continue;
             if (protocol == "tcp" && listening == port) continue;
             findings.Add($"{protocol} port {listening} listens on {(address is "*" or "0.0.0.0" or "::" ? "every address" : address)}; only {port}/tcp may");
+        }
+        return findings;
+    }
+
+    /// <summary>
+    /// What <c>vaulty-vault alarm-channels</c> says: no channel at all (exit code 1) is a finding outside development, and so
+    /// is every channel whose last attempt failed.
+    /// </summary>
+    public static IReadOnlyList<string> AlarmChannelFindings(int exitCode, string output, bool development, List<string> lines)
+    {
+        ArgumentNullException.ThrowIfNull(lines);
+        var findings = new List<string>();
+        if (exitCode == 1 || (output ?? "").Contains("No alarm channel", StringComparison.Ordinal))
+        {
+            if (development) lines.Add("alarms: no alarm channel (development)");
+            else findings.Add("the vault has no alarm channel: add one in Vaulty under Settings > Storage");
+            return findings;
+        }
+        foreach (var line in (output ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var failing = line.IndexOf("FAILING since", StringComparison.Ordinal);
+            if (failing <= 0) continue;
+            // "portal   webhook Teams   FAILING since ...: reason": the channel's name without where it was set.
+            var name = line[..failing].Trim();
+            if (name.StartsWith("portal ", StringComparison.Ordinal) || name.StartsWith("console ", StringComparison.Ordinal)) name = name[(name.IndexOf(' ', StringComparison.Ordinal) + 1)..].Trim();
+            findings.Add($"alarm channel {name} fails: {line[(failing + "FAILING ".Length)..]}");
         }
         return findings;
     }

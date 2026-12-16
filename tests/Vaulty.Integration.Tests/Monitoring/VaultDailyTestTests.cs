@@ -50,6 +50,12 @@ public sealed class VaultDailyTestTests(PostgresDatabase db) : IClassFixture<Pos
         clock.Advance(TimeSpan.FromDays(1));
         await test.RecordAsync(failed with { TestedAt = clock.GetUtcNow() });
         Assert.Single(await AlertsAsync(api, seed.Org));
+        // A new failure reaches the webhooks once, as a critical event; a failure that lasts is not repeated.
+        await using (var session = await OrganizationSession.BeginAsync(api, seed.Org))
+        {
+            Assert.Equal("critical", Assert.Single(await session.Connection.QueryAsync<string>(
+                "SELECT severity FROM vaulty.notification_events WHERE kind = @kind", new { kind = VaultDailyTest.AlertKind }, session.Transaction)));
+        }
 
         clock.Advance(TimeSpan.FromDays(1));
         var passed = await test.RecordAsync(new StorageTestResult(clock.GetUtcNow(), [new StorageCheck("Worker cannot delete", true, "OK")], 0));

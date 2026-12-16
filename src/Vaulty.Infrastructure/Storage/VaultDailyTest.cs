@@ -27,7 +27,7 @@ public sealed record VaultDailyTestState(
 /// </summary>
 public sealed class VaultDailyTest(PlatformSettings settings, VaultSetup setup, NpgsqlDataSource dataSource, TimeProvider clock, ILogger<VaultDailyTest> logger)
 {
-    public const string AlertKind = "storage.vault_test";
+    public const string AlertKind = Core.Notifications.NotificationKinds.VaultTestFailed;
     public static readonly TimeSpan Interval = TimeSpan.FromDays(1);
 
     /// <summary>Tests the vaults when the last test is a day old or more; returns the new outcome, or null when nothing was due.</summary>
@@ -99,7 +99,8 @@ public sealed class VaultDailyTest(PlatformSettings settings, VaultSetup setup, 
             {
                 var message = Message(state.Failed);
                 var details = new { failed = state.Failed.Select(c => new { name = c.Name, detail = c.Detail }) };
-                if (!await Alerts.RaiseAsync(session, null, null, AlertKind, "critical", message, details, cancellationToken, publishEvent: false).ConfigureAwait(false))
+                // A new failure is also an event for webhooks (storage.vault_test); a failure that lasts is not repeated.
+                if (!await Alerts.RaiseAsync(session, null, null, AlertKind, "critical", message, details, cancellationToken).ConfigureAwait(false))
                 {
                     // Already open: the portal shows what fails today, without a new mail.
                     await session.Connection.ExecuteAsync(new CommandDefinition(

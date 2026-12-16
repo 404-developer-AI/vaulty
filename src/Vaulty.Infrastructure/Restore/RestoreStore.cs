@@ -206,6 +206,22 @@ public sealed class RestoreStore(NpgsqlDataSource dataSource, TimeProvider clock
         await session.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>The outcome of a restore or export in one sentence, for a notification.</summary>
+    public static string RestoreMessage(string? kind, string state, RestoreCounts counts)
+    {
+        ArgumentNullException.ThrowIfNull(counts);
+        var what = kind == "export" ? "Export" : "Restore";
+        var verb = kind == "export" ? "exported" : "restored";
+        var done = $"{counts.Restored} of {counts.Total} {(counts.Total == 1 ? "item" : "items")} {verb}";
+        return state switch
+        {
+            "succeeded" => $"{what} finished: {done}.",
+            "partial" => $"{what} finished with {counts.Failed} failed {(counts.Failed == 1 ? "item" : "items")}: {done}. Open its report to see why.",
+            "cancelled" => $"{what} cancelled: {done}, {counts.Skipped} skipped.",
+            _ => $"{what} failed: {done}. Open its report to see why.",
+        };
+    }
+
     /// <summary>Closes the restore: items not done when it was cancelled are skipped; the outcome and counts are recorded and audited.</summary>
     public async Task<(string State, RestoreCounts Counts)> FinishAsync(Guid organizationId, Guid restoreId, bool cancelled, string? failure,
         CancellationToken cancellationToken = default)
@@ -234,7 +250,12 @@ public sealed class RestoreStore(NpgsqlDataSource dataSource, TimeProvider clock
                 "SELECT tenant_id, protected_object_id FROM vaulty.restores WHERE id = @restoreId", new { restoreId }, session.Transaction,
                 cancellationToken: cancellationToken)).ConfigureAwait(false);
             await Notifications.NotificationEvents.PublishAsync(session, Core.Notifications.NotificationKinds.RestoreCompleted, target.TenantId, target.ObjectId,
-                new { restore = restoreId, kind, state, counts.Total, counts.Restored, counts.Skipped, counts.Failed }, cancellationToken).ConfigureAwait(false);
+                new
+                {
+                    restore = restoreId, kind, state, counts.Total, counts.Restored, counts.Skipped, counts.Failed,
+                    severity = state switch { "failed" => "critical", "partial" => "warning", _ => "info" },
+                    message = RestoreMessage(kind, state, counts),
+                }, cancellationToken).ConfigureAwait(false);
             await session.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         return (state, counts);

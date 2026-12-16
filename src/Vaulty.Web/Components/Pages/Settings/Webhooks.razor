@@ -3,6 +3,7 @@
 @using Vaulty.Core.Notifications
 @using Vaulty.Infrastructure.Notifications
 @inject WebhookService WebhookService
+@inject Vaulty.Infrastructure.Tenants.CustomerService Customers
 @inject CurrentAccess Current
 @inject DisplayTime Time
 @inject ISnackbar Snackbar
@@ -11,25 +12,79 @@
 <PageTitle>Webhooks · Vaulty</PageTitle>
 
 <PageHeader Title="Webhooks">
-    <LedeContent>Vaulty posts a signed JSON message to your endpoint when something happens. Verify the <code>Vaulty-Signature</code> header with the
-        secret: HMAC-SHA256 over the timestamp, a dot and the raw body. Reject messages older than five minutes and repeated <code>Vaulty-Delivery</code> IDs.</LedeContent>
+    <LedeContent>Vaulty sends a message to your endpoint when something happens: signed JSON for your own receiver or PSA, or a ready-made message in a
+        Slack or Microsoft Teams channel. Per webhook you choose the events, how severe they must be, and which customers they are about.</LedeContent>
 </PageHeader>
-<Section Title="Add a webhook">
+<Section Title="@(_editing is null ? "Add a webhook" : $"Change the webhook {_name}")">
     <div class="vy-grid-2" style="max-width: 820px">
         <MudTextField @bind-Value="_name" Label="Name" Variant="Variant.Outlined" />
-        <MudTextField @bind-Value="_url" Label="URL" Variant="Variant.Outlined" HelperText="https only, for example https://hooks.example.com/vaulty" />
+        <MudSelect T="string" @bind-Value="_format" Label="Format" Variant="Variant.Outlined">
+            @foreach (var (format, label) in WebhookFormats.All)
+            {
+                <MudSelectItem T="string" Value="@format">@label</MudSelectItem>
+            }
+        </MudSelect>
     </div>
-    <div class="mt-3 vy-wizard-h">Events</div>
-    <div class="mt-2">
-        @foreach (var (kind, description) in NotificationKinds.All)
+    <MudTextField Class="mt-3" Style="max-width: 820px" @bind-Value="_url" Label="URL" Variant="Variant.Outlined" HelperText="@UrlHelp(_format)" />
+    @if (_format == WebhookFormats.Json)
+    {
+        <p class="vy-muted mt-2" style="max-width: 820px">
+            Verify the <code>Vaulty-Signature</code> header with the webhook's secret: HMAC-SHA256 over the timestamp, a dot and the raw body. Reject messages
+            older than five minutes and repeated <code>Vaulty-Delivery</code> IDs.
+        </p>
+    }
+    <div class="vy-grid-2 mt-3" style="max-width: 820px">
+        <MudSelect T="string" @bind-Value="_minSeverity" Label="Severity" Variant="Variant.Outlined" HelperText="The least severe events this webhook receives">
+            @foreach (var (severity, label) in NotificationSeverity.All)
+            {
+                <MudSelectItem T="string" Value="@severity">@label</MudSelectItem>
+            }
+        </MudSelect>
+        <div>
+            <MudRadioGroup T="bool" @bind-Value="_allCustomers">
+                <MudRadio T="bool" Value="true" Dense="true">Every customer</MudRadio>
+                <MudRadio T="bool" Value="false" Dense="true">Only these customers</MudRadio>
+            </MudRadioGroup>
+            @if (!_allCustomers)
+            {
+                <MudSelect T="Guid" Label="Customers" MultiSelection="true" SelectedValues="@_customerIds" SelectedValuesChanged="@(v => _customerIds = v.ToHashSet())"
+                           ToStringFunc="@CustomerName" Variant="Variant.Outlined" Class="mt-1">
+                    @foreach (var customer in _customers)
+                    {
+                        <MudSelectItem T="Guid" Value="@customer.Id">@customer.Name</MudSelectItem>
+                    }
+                </MudSelect>
+            }
+        </div>
+    </div>
+    @if (!_allCustomers)
+    {
+        <Notice Tone="neutral" Class="mt-2" Title="Events about the Vaulty host and the vaults">A webhook for chosen customers only receives events about those customers.
+            Events about the Vaulty host and the vaults go to webhooks for every customer.</Notice>
+    }
+    @foreach (var group in NotificationKinds.All.GroupBy(k => NotificationKinds.Group(k.Kind)))
+    {
+        <div class="mt-3 vy-wizard-h">@group.Key</div>
+        <div class="mt-1">
+            @foreach (var (kind, description) in group)
+            {
+                <MudCheckBox T="bool" Value="@_events.Contains(kind)" ValueChanged="@(v => Toggle(kind, v))" Dense="true"
+                             Disabled="@(!_allCustomers && NotificationKinds.IsPlatform(kind))">
+                    @description <span class="vy-muted">· @kind</span>
+                </MudCheckBox>
+            }
+        </div>
+    }
+    <div class="vy-wizard-footer">
+        @if (_editing is not null)
         {
-            <MudCheckBox T="bool" Value="@_events.Contains(kind)" ValueChanged="@(v => Toggle(kind, v))" Label="@($"{kind} · {description}")" Dense="true" />
+            <MudButton Variant="Variant.Text" OnClick="ResetForm">Cancel</MudButton>
         }
+        <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="SaveAsync">@(_editing is null ? "Add webhook" : "Save changes")</MudButton>
     </div>
-    <div class="vy-wizard-footer"><MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="CreateAsync">Add webhook</MudButton></div>
     @if (_secret is not null)
     {
-        <Notice Tone="info" Class="mt-3" Title="Signing secret, shown once">Store it in the receiver now; Vaulty cannot show it again.</Notice>
+        <Notice Tone="info" Class="mt-3" Title="Signing secret, shown once">Store it in the receiver now; Vaulty cannot show it again. Slack and Teams do not need it.</Notice>
         <pre class="vy-secret mt-2">@_secret</pre>
     }
 </Section>
@@ -45,13 +100,21 @@
         <div class="vy-row-head">
             <span class="vy-status @(hook.Enabled ? "protected" : "neutral")">@(hook.Enabled ? "Enabled" : "Disabled")</span>
             <strong>@hook.Name</strong>
-            <span class="vy-muted">@hook.Url</span>
+            <span class="vy-muted">@NetworkAddresses.Display(hook.Url)</span>
+        </div>
+        <div class="vy-muted mt-1">
+            @FormatName(hook.Format) · @SeverityName(hook.MinSeverity) ·
+            @(hook.CustomerIds is { } ids ? $"{ids.Count} {(ids.Count == 1 ? "customer" : "customers")}: {string.Join(", ", ids.Select(CustomerName))}" : "Every customer")
         </div>
         <div class="vy-muted mt-1">@string.Join(", ", hook.Events)</div>
         <div class="mt-2">
             <MudButton Size="Size.Small" Variant="Variant.Outlined" OnClick="@(() => TestAsync(hook))">Send a test</MudButton>
+            <MudButton Size="Size.Small" Variant="Variant.Text" OnClick="@(() => Edit(hook))">Change</MudButton>
             <MudButton Size="Size.Small" Variant="Variant.Text" OnClick="@(() => SetEnabledAsync(hook, !hook.Enabled))">@(hook.Enabled ? "Disable" : "Enable")</MudButton>
-            <MudButton Size="Size.Small" Variant="Variant.Text" OnClick="@(() => RotateAsync(hook))">New secret</MudButton>
+            @if (hook.Format == WebhookFormats.Json)
+            {
+                <MudButton Size="Size.Small" Variant="Variant.Text" OnClick="@(() => RotateAsync(hook))">New secret</MudButton>
+            }
             <MudButton Size="Size.Small" Variant="Variant.Text" Color="Color.Error" OnClick="@(() => DeleteAsync(hook))">Delete</MudButton>
         </div>
         @if (_deliveries.TryGetValue(hook.Id, out var deliveries) && deliveries.Count > 0)
@@ -76,15 +139,22 @@
 }
 @code {
     private IReadOnlyList<WebhookRow> _hooks = [];
+    private IReadOnlyList<Vaulty.Infrastructure.Tenants.CustomerRow> _customers = [];
     private readonly Dictionary<Guid, IReadOnlyList<DeliveryRow>> _deliveries = [];
+    private Guid? _editing;
     private string? _name;
     private string? _url;
-    private readonly HashSet<string> _events = [.. Vaulty.Infrastructure.Platform.DisplaySettings.Default.WebhookEvents];
+    private string _format = WebhookFormats.Json;
+    private string _minSeverity = NotificationSeverity.Info;
+    private bool _allCustomers = true;
+    private HashSet<Guid> _customerIds = [];
+    private HashSet<string> _events = [.. Vaulty.Infrastructure.Platform.DisplaySettings.Default.WebhookEvents];
     private string? _secret;
 
     protected override async Task OnInitializedAsync()
     {
         await Time.LoadAsync();
+        _customers = await Customers.ListAsync((await Current.GetAsync()).OrganizationId);
         await LoadAsync();
     }
 
@@ -96,18 +166,67 @@
         foreach (var hook in _hooks) _deliveries[hook.Id] = await WebhookService.DeliveriesAsync(access, hook.Id);
     }
 
+    private static string UrlHelp(string format) => format switch
+    {
+        WebhookFormats.Slack => "The incoming webhook URL of a Slack app (Slack shows it under Incoming Webhooks)",
+        WebhookFormats.Teams => "The URL of a Teams workflow \"Post to a channel when a webhook request is received\"",
+        _ => "https only, for example https://hooks.example.com/vaulty",
+    };
+
+    private static string FormatName(string format) => format switch { WebhookFormats.Slack => "Slack", WebhookFormats.Teams => "Microsoft Teams", _ => "JSON, signed" };
+
+    private static string SeverityName(string severity) => severity switch
+    {
+        NotificationSeverity.Critical => "critical only",
+        NotificationSeverity.Warning => "warnings and critical",
+        _ => "every severity",
+    };
+
+    private string CustomerName(Guid id) => _customers.FirstOrDefault(c => c.Id == id)?.Name ?? "a removed customer";
+
     private void Toggle(string kind, bool on)
     {
         if (on) _events.Add(kind);
         else _events.Remove(kind);
     }
 
-    private async Task CreateAsync()
+    private void Edit(WebhookRow hook)
     {
+        (_editing, _name, _url, _format, _minSeverity) = (hook.Id, hook.Name, hook.Url, hook.Format, hook.MinSeverity);
+        _allCustomers = hook.CustomerIds is null;
+        _customerIds = hook.CustomerIds?.ToHashSet() ?? [];
+        _events = hook.Events.ToHashSet(StringComparer.Ordinal);
+        _secret = null;
+    }
+
+    private void ResetForm()
+    {
+        (_editing, _name, _url, _format, _minSeverity, _allCustomers) = (null, null, null, WebhookFormats.Json, NotificationSeverity.Info, true);
+        _customerIds = [];
+        _events = [.. Vaulty.Infrastructure.Platform.DisplaySettings.Default.WebhookEvents];
+    }
+
+    private async Task SaveAsync()
+    {
+        // A webhook for chosen customers never receives events about the platform; they are not saved with it.
+        var events = _allCustomers ? _events.ToList() : _events.Where(e => !NotificationKinds.IsPlatform(e)).ToList();
+        IReadOnlyCollection<Guid>? customers = _allCustomers ? null : _customerIds;
         try
         {
-            (_, _secret) = await WebhookService.CreateAsync(await Current.GetAsync(), _name ?? "", _url ?? "", _events);
-            (_name, _url) = (null, null);
+            var access = await Current.GetAsync();
+            if (_editing is { } id)
+            {
+                await WebhookService.UpdateAsync(access, id, _name ?? "", _url ?? "", events, _format, _minSeverity, customers);
+                Snackbar.Add("Webhook saved.", Severity.Success);
+            }
+            else
+            {
+                (_, _secret) = await WebhookService.CreateAsync(access, _name ?? "", _url ?? "", events, default, _format, _minSeverity, customers);
+                if (_format != WebhookFormats.Json) _secret = null;
+            }
+            var secret = _secret;
+            ResetForm();
+            _secret = secret;
             await LoadAsync();
         }
         catch (InvalidOperationException ex)
@@ -142,6 +261,7 @@
             return;
         }
         await WebhookService.DeleteAsync(await Current.GetAsync(), hook.Id);
+        if (_editing == hook.Id) ResetForm();
         await LoadAsync();
     }
 }

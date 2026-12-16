@@ -24,7 +24,7 @@ public sealed class VaultServerTests
         [VaultRole.Admin] =
         [
             VaultOperation.RequestRelease, VaultOperation.CancelRelease, VaultOperation.LegalHold, VaultOperation.AdmitTenant,
-            VaultOperation.ProposePeer, VaultOperation.Move,
+            VaultOperation.ProposePeer, VaultOperation.Move, VaultOperation.AlarmChannels,
         ],
         [VaultRole.Recover] = [VaultOperation.Get, VaultOperation.Head, VaultOperation.List],
         [VaultRole.Peer] = [VaultOperation.MovePeer],
@@ -83,6 +83,8 @@ public sealed class VaultServerTests
         VaultOperation.Move => new HttpRequestMessage(HttpMethod.Delete, $"v1/moves/{new string('0', 32)}"),
         // Only a confirmed peer reaches what a move covers; every client role is refused.
         VaultOperation.MovePeer => new HttpRequestMessage(HttpMethod.Get, $"v1/moves/{new string('0', 32)}/objects"),
+        // A test alarm changes nothing; with no channel it answers an empty list.
+        VaultOperation.AlarmChannels => new HttpRequestMessage(HttpMethod.Post, "v1/alarm-channels/test"),
         _ => throw new ArgumentOutOfRangeException(nameof(operation)),
     };
 
